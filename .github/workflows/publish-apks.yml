@@ -3,6 +3,10 @@ name: Publish SFA Mieru APKs
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/publish-apks.yml"
 
 permissions:
   actions: read
@@ -13,11 +17,11 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      - name: Download successful build 4
+      - name: Download successful build 6
         uses: actions/download-artifact@v4
         with:
           name: SFA-Mieru-build-results
-          run-id: 42524392404
+          run-id: 47103538081
           repository: ${{ github.repository }}
           github-token: ${{ github.token }}
           path: source
@@ -92,7 +96,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          tag="sfa-mieru-1.15-alpha13-test"
+          tag="sfa-mieru-1.15-alpha15-test"
 
           if gh release view "$tag" \
             --repo "$GITHUB_REPOSITORY" \
@@ -106,6 +110,6 @@ jobs:
               --repo "$GITHUB_REPOSITORY" \
               --target main \
               --title "SFA 1.15 + Mieru (Test)" \
-              --notes "Unofficial debug build based on official sing-box 1.15.0-alpha.13 with Mieru. Built from successful GitHub Actions run #4. Not yet tested on Android devices." \
+              --notes "Unofficial debug build based on official sing-box 1.15.0-alpha.15 with Mieru. Built from successful GitHub Actions run #6. Not yet tested on Android devices." \
               --prerelease
           fi
