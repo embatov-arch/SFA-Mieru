@@ -3,6 +3,11 @@ name: Build SFA 1.15 with Mieru
 
 on:
   workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'patches/**'
 
 permissions:
   contents: read
@@ -13,11 +18,17 @@ jobs:
     timeout-minutes: 120
 
     steps:
-      - name: Get official sing-box 1.15.0-alpha.13
+      - name: Checkout personal patches
+        uses: actions/checkout@v4
+        with:
+          path: personal
+          persist-credentials: false
+
+      - name: Get official sing-box 1.15.0-alpha.15
         uses: actions/checkout@v4
         with:
           repository: SagerNet/sing-box
-          ref: 824dbcfb4dd0a95921840b1737b950cde590241e
+          ref: 64417bc8e802367a2fb25edaddf6dee06bbed29c
           path: sing-box
           persist-credentials: false
 
@@ -33,7 +44,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: SagerNet/sing-box-for-android
-          ref: a548a7903e96266a0046018562c73b192edbfc18
+          ref: 5e9162e42041f1ae75138a62227b43e6e726f6c1
           path: sing-box-for-android
           persist-credentials: false
 
@@ -46,7 +57,7 @@ jobs:
       - name: Set up Go 1.25.5
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.5'
+          go-version-file: sing-box/go.mod
           cache: false
 
       - name: Set up Android SDK
@@ -130,19 +141,47 @@ jobs:
           print('Mieru integration applied.')
           PY
 
+
+      - name: Fix Mieru UDP DNS resolution
+        run: |
+          cp personal/patches/mieru_dns*.go sing-box/protocol/mieru/
+
+          python3 - <<'PYFIX'
+          from pathlib import Path
+
+          p = Path("sing-box/protocol/mieru/outbound.go")
+          s = p.read_text()
+
+          anchor = "\tc := mieruclient.NewClient()"
+
+          assert s.count(anchor) == 1
+
+          code = """\tif options.Transport == "UDP" && M.IsDomainName(options.Server) {
+                  config.Resolver, err = newMieruDNSResolver(ctx, options.DialerOptions)
+                  if err != nil {
+                      return nil, err
+                  }
+              }
+          """
+
+          anchor = anchor.replace("\\t", "\t")
+          assert s.count(anchor) == 1
+          p.write_text(s.replace(anchor, code + anchor, 1))
+          PYFIX
+
       - name: Install Mieru Go dependency
         working-directory: sing-box
         run: |
           go mod edit -require=github.com/enfein/mieru/v3@v3.38.0
           go mod tidy
-          gofmt -w option/mieru.go protocol/mieru/inbound.go protocol/mieru/outbound.go
+          gofmt -w option/mieru.go protocol/mieru/*.go
           git diff --check
           git status --short
 
       - name: Compile-test Mieru and registry
         working-directory: sing-box
         run: |
-          go test ./protocol/mieru ./option ./include
+          go test -ldflags="-checklinkname=0" ./protocol/mieru ./option ./include
 
       - name: Check Mieru JSON without Linux Cronet
         working-directory: sing-box
