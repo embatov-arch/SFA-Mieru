@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: SagerNet/sing-box-for-android
-          ref: 5e9162e42041f1ae75138a62227b43e6e726f6c1
+          ref: 7478b925dbb5835ad5cd1f9a7ab3045d6110c8e4
           path: sing-box-for-android
           persist-credentials: false
 
