@@ -1,4 +1,4 @@
-name: Build SFA alpha.17 with sing-quic v2
+name: Build SFA alpha.17 QUIC v2 ARM64 Release
 on:
   workflow_dispatch:
 permissions:
@@ -72,7 +72,7 @@ jobs:
         run: mkdir -p sing-box-for-android/app/libs
       - name: Build Android libraries
         working-directory: sing-box
-        run: go run ./cmd/internal/build_libbox -target android
+        run: go run ./cmd/internal/build_libbox -target android -platform android/arm64
       - name: Verify native libraries
         run: |
           set -euo pipefail
@@ -92,38 +92,70 @@ jobs:
           s = p.read_text()
           old = 'applicationId = "io.nekohasekai.sfa"'
           assert s.count(old) == 1, 'Unexpected applicationId'
-          p.write_text(s.replace(old, 'applicationId = "io.nekohasekai.sfa.quicv2"', 1))
+          s = s.replace(old, 'applicationId = "io.nekohasekai.sfa.quicv2.release"', 1)
+          old_abi = 'include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")'
+          assert s.count(old_abi) == 1
+          s = s.replace(old_abi, 'include("arm64-v8a")', 1)
+          assert s.count('isUniversalApk = true') == 1
+          s = s.replace('isUniversalApk = true', 'isUniversalApk = false', 1)
+          assert 'isMinifyEnabled = true' in s
+          p.write_text(s)
           p = root / 'version.properties'
           s = p.read_text()
           old = 'VERSION_NAME=1.15.0-alpha.17'
           assert s.count(old) == 1, 'Unexpected Android version'
           p.write_text(s.replace(old, old + '-quicv2', 1))
           PY
-      - name: Build standard SFA APKs
+      - name: Build signed ARM64 Release APK
         working-directory: sing-box-for-android
+        env:
+          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
+          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
         run: |
+          set -euo pipefail
+          test -n "$SFA_KEYSTORE" && test -n "$SFA_PASSWORD"
+          umask 077
+          trap 'rm -f app/release.keystore local.properties' EXIT
+          printf '%s' "$SFA_KEYSTORE" | base64 -d > app/release.keystore
+          printf 'KEYSTORE_PASS=%s\nALIAS_NAME=sfa-quic\nALIAS_PASS=%s\n' "$SFA_PASSWORD" "$SFA_PASSWORD" > local.properties
           chmod +x gradlew
-          ./gradlew :app:assembleOtherDebug --no-daemon
-      - name: Verify APK outputs
+          ./gradlew :app:assembleOtherRelease --no-daemon
+      - name: Verify signed APK and report size
         run: |
-          python3 - <<'PY'
+          set -euo pipefail
+          python3 - <<'PYVERIFY'
           from pathlib import Path
           from zipfile import ZipFile
-          apks = list(Path('sing-box-for-android/app/build/outputs/apk/other/debug').glob('*.apk'))
-          assert apks, 'No APK files produced'
-          arm64 = False
-          for apk in apks:
-              with ZipFile(apk) as z:
-                  assert z.testzip() is None, apk
-                  assert 'AndroidManifest.xml' in z.namelist(), apk
-                  arm64 |= any(n.startswith('lib/arm64-v8a/') and n.endswith('/libbox.so') for n in z.namelist())
-              print(apk.name, apk.stat().st_size)
-          assert arm64, 'No arm64 APK with libbox.so'
-          PY
-      - name: Upload APKs
+          import shutil
+          apks = list(Path('sing-box-for-android/app/build/outputs/apk/other/release').glob('*.apk'))
+          assert len(apks) == 1, apks
+          apk = apks[0]
+          with ZipFile(apk) as z:
+              assert z.testzip() is None
+              names = z.namelist()
+              assert 'AndroidManifest.xml' in names
+              abis = {n.split('/')[1] for n in names if n.startswith('lib/') and n.endswith('.so')}
+              assert abis == {'arm64-v8a'}, abis
+              assert 'lib/arm64-v8a/libbox.so' in names
+              for n in sorted(names):
+                  if n.endswith('.so') or n.endswith('.dex'):
+                      i = z.getinfo(n)
+                      print(n, 'compressed', i.compress_size, 'uncompressed', i.file_size)
+          Path('dist').mkdir(exist_ok=True)
+          dst = Path('dist/SFA-1.15.0-alpha.17-quicv2-arm64-v8a.apk')
+          shutil.copy2(apk, dst)
+          print('APK bytes:', dst.stat().st_size)
+          print('Official alpha.17 ARM64 bytes: 36514063')
+          PYVERIFY
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          test -n "$signer"
+          "$signer" verify --verbose --print-certs dist/*.apk
+          sha256sum dist/*.apk
+      - name: Upload single ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: SFA-1.15-alpha17-quic-v2
-          path: sing-box-for-android/app/build/outputs/apk/other/debug/*.apk
+          name: SFA-1.15-alpha17-quic-v2-arm64-release
+          path: dist/*.apk
           if-no-files-found: error
+          compression-level: 0
           retention-days: 7
