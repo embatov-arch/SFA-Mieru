@@ -1,0 +1,56 @@
+name: Alpha17 TUN CI
+on:
+  push:
+    branches: [test/alpha17-tcp-restore]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  tun-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: UDP transmit regression tests
+        run: go test -count=1 -v -run '^(TestGoUDPHeaderPaths|TestGoUDPChecksumTemplate|TestSharedPacketContext|TestSharedNATContext)$' .
+      - name: Race detector
+        run: go test -race -count=1 -run '^(TestGoUDPHeaderPaths|TestGoUDPChecksumTemplate|TestSharedPacketContext|TestSharedNATContext)$' .
+      - name: Install networking tools
+        run: sudo apt-get update && sudo apt-get install -y iproute2
+      - name: Full TUN tests
+        run: go test -count=1 -timeout=8m -exec sudo .
+  core-dependencies:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          path: core
+      - uses: actions/checkout@v4
+        with:
+          repository: embatov-arch/sing-quic-refactor
+          ref: fbc6355d4000b3023a1b7f3bdadb2f62309cfe20
+          path: quic-src
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Test TUN using alpha17 dependency graph
+        working-directory: core
+        run: |
+          set -euxo pipefail
+          go mod edit -replace=github.com/sagernet/sing-tun="$GITHUB_WORKSPACE"
+          go mod edit -replace=github.com/sagernet/sing-quic="$GITHUB_WORKSPACE/quic-src"
+          go list -mod=mod -m github.com/sagernet/sing github.com/sagernet/sing-tun github.com/sagernet/sing-quic github.com/sagernet/quic-go github.com/sagernet/cronet-go
+          go test -mod=mod -count=1 -v -run '^(TestGoUDPHeaderPaths|TestGoUDPChecksumTemplate|TestSharedPacketContext|TestSharedNATContext)$' github.com/sagernet/sing-tun

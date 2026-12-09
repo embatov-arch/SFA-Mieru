@@ -1,5 +1,10 @@
-name: Build SFA alpha.17 QUIC v2 ARM64 Release
+name: Build SFA alpha.17 unified ARM64 Release
 on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/build.yml'
+      - 'modules/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -8,19 +13,16 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
+      - name: Checkout unified client sources
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - name: Get official sing-box alpha.17
         uses: actions/checkout@v4
         with:
           repository: SagerNet/sing-box
           ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
           path: sing-box
-          persist-credentials: false
-      - name: Get tested sing-quic v2
-        uses: actions/checkout@v4
-        with:
-          repository: embatov-arch/sing-quic-refactor
-          ref: 6cdfcc2cb2fa6d395d5a9a3b04981667e20a95b8
-          path: sing-quic-refactor
           persist-credentials: false
       - name: Get official SFA alpha.17
         uses: actions/checkout@v4
@@ -46,20 +48,22 @@ jobs:
         run: |
           sdkmanager 'platforms;android-37.1' 'ndk;28.0.13004108'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
-      - name: Link exact tested sing-quic revision
+      - name: Link local TUN and QUIC modules
         working-directory: sing-box
         run: |
           set -euo pipefail
-          test "$(git -C ../sing-quic-refactor rev-parse HEAD)" = '6cdfcc2cb2fa6d395d5a9a3b04981667e20a95b8'
           git tag -f v1.15.0-alpha.17
-          go mod edit "-replace=github.com/sagernet/sing-quic=$(realpath ../sing-quic-refactor)"
+          go mod edit "-replace=github.com/sagernet/sing-tun=$(realpath ../modules/sing-tun)"
+          go mod edit "-replace=github.com/sagernet/sing-quic=$(realpath ../modules/sing-quic)"
           go mod tidy
-          go list -m -json github.com/sagernet/sing-quic | python3 -c 'import json,sys,pathlib; j=json.load(sys.stdin); assert pathlib.Path(j["Replace"]["Dir"]).resolve()==pathlib.Path("../sing-quic-refactor").resolve(), j; print(json.dumps(j, indent=2))'
-          go list -m github.com/sagernet/quic-go
+          go list -m -json github.com/sagernet/sing-tun github.com/sagernet/sing-quic
+          test "$(go list -m -f '{{.Replace.Dir}}' github.com/sagernet/sing-tun)" = "$(realpath ../modules/sing-tun)"
+          test "$(go list -m -f '{{.Replace.Dir}}' github.com/sagernet/sing-quic)" = "$(realpath ../modules/sing-quic)"
           git diff --check
-      - name: Compile-test core with modified QUIC library
+      - name: Check tested TUN and QUIC in the final dependency graph
         working-directory: sing-box
         run: |
+          go test -count=1 -run '^(TestGoUDPHeaderPaths|TestGoUDPChecksumTemplate|TestSharedPacketContext|TestSharedNATContext)$' github.com/sagernet/sing-tun
           go test -ldflags='-checklinkname=0' -tags with_quic ./protocol/hysteria ./protocol/hysteria2 ./protocol/tuic ./include
       - name: Install official gomobile tools
         working-directory: sing-box
@@ -70,13 +74,24 @@ jobs:
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
       - name: Prepare Android library folder
         run: mkdir -p sing-box-for-android/app/libs
-      - name: Build Android libraries
+      - name: Build modern ARM64 library only
         working-directory: sing-box
-        run: go run ./cmd/internal/build_libbox -target android -platform android/arm64
+        run: |
+          python3 - <<'PYBUILD'
+          from pathlib import Path
+          p = Path('cmd/internal/build_libbox/main.go')
+          s = p.read_text()
+          marker = '\n\t// Build legacy variant (SDK 21, no naive outbound)'
+          assert s.count(marker) == 1
+          start = s.index(marker)
+          end = s.index('\n}\n\nfunc buildApple()', start)
+          p.write_text(s[:start] + s[end:])
+          PYBUILD
+          go run ./cmd/internal/build_libbox -target android -platform android/arm64
       - name: Verify native libraries
         run: |
           set -euo pipefail
-          for file in libbox.aar libbox-legacy.aar; do
+          for file in libbox.aar; do
             archive="sing-box-for-android/app/libs/$file"
             test -s "$archive"
             unzip -tq "$archive"
@@ -99,12 +114,13 @@ jobs:
           assert s.count('isUniversalApk = true') == 1
           s = s.replace('isUniversalApk = true', 'isUniversalApk = false', 1)
           assert 'isMinifyEnabled = true' in s
+          assert 'useLegacyPackaging = true' in s
           p.write_text(s)
           p = root / 'version.properties'
           s = p.read_text()
           old = 'VERSION_NAME=1.15.0-alpha.17'
           assert s.count(old) == 1, 'Unexpected Android version'
-          p.write_text(s.replace(old, old + '-quicv2', 1))
+          p.write_text(s.replace(old, old + '-unified', 1))
           PY
       - name: Build signed ARM64 Release APK
         working-directory: sing-box-for-android
@@ -142,10 +158,13 @@ jobs:
                       i = z.getinfo(n)
                       print(n, 'compressed', i.compress_size, 'uncompressed', i.file_size)
           Path('dist').mkdir(exist_ok=True)
-          dst = Path('dist/SFA-1.15.0-alpha.17-quicv2-arm64-v8a.apk')
+          dst = Path('dist/SFA-1.15.0-alpha.17-unified-arm64-v8a.apk')
           shutil.copy2(apk, dst)
           print('APK bytes:', dst.stat().st_size)
           print('Official alpha.17 ARM64 bytes: 36514063')
+          size = dst.stat().st_size
+          print(f'APK size: {size/1_000_000:.2f} MB ({size/1048576:.2f} MiB)')
+          assert size <= 40_000_000, f'APK too large: {size} bytes; inspect native libraries before release'
           PYVERIFY
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           test -n "$signer"
@@ -154,7 +173,7 @@ jobs:
       - name: Upload single ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: SFA-1.15-alpha17-quic-v2-arm64-release
+          name: SFA-1.15-alpha17-unified-arm64-release
           path: dist/*.apk
           if-no-files-found: error
           compression-level: 0
