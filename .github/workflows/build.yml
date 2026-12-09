@@ -1,286 +1,129 @@
-
-name: Build SFA 1.15 with Mieru
-
+name: Build SFA alpha.17 with sing-quic v2
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-    paths:
-      - '.github/workflows/build.yml'
-      - 'patches/**'
-
 permissions:
   contents: read
-
 jobs:
   build:
     runs-on: ubuntu-latest
     timeout-minutes: 120
-
     steps:
-      - name: Checkout personal patches
-        uses: actions/checkout@v4
-        with:
-          path: personal
-          persist-credentials: false
-
-      - name: Get official sing-box 1.15.0-alpha.15
+      - name: Get official sing-box alpha.17
         uses: actions/checkout@v4
         with:
           repository: SagerNet/sing-box
-          ref: 64417bc8e802367a2fb25edaddf6dee06bbed29c
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
           path: sing-box
           persist-credentials: false
-
-      - name: Get Mieru implementation from its author
+      - name: Get tested sing-quic v2
         uses: actions/checkout@v4
         with:
-          repository: enfein/mbox
-          ref: 1c5b39718ebcd05e6adb31f95246fbf056be9bd7
-          path: mbox
+          repository: embatov-arch/sing-quic-refactor
+          ref: 6cdfcc2cb2fa6d395d5a9a3b04981667e20a95b8
+          path: sing-quic-refactor
           persist-credentials: false
-
-      - name: Get official SFA Android application
+      - name: Get official SFA alpha.17
         uses: actions/checkout@v4
         with:
           repository: SagerNet/sing-box-for-android
-          ref: 7478b925dbb5835ad5cd1f9a7ab3045d6110c8e4
+          ref: c9ca21f80d058662ad023b7c4d5997cc621d8a5d
           path: sing-box-for-android
+          submodules: recursive
           persist-credentials: false
-
-      - name: Set up Java 17
+      - name: Setup Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-
-      - name: Set up Go 1.25.5
+      - name: Setup Go (official alpha.17 build version)
         uses: actions/setup-go@v5
         with:
-          go-version-file: sing-box/go.mod
+          go-version: '1.27.4'
           cache: false
-
-      - name: Set up Android SDK
+      - name: Setup Android SDK
         uses: android-actions/setup-android@v4
-
       - name: Install Android SDK and NDK
         run: |
           sdkmanager 'platforms;android-37.1' 'ndk;28.0.13004108'
-
-      - name: Add Mieru to official sing-box
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          from shutil import copy2
-
-          core = Path('sing-box')
-          source = Path('mbox')
-
-          files = (
-              'option/mieru.go',
-              'protocol/mieru/inbound.go',
-              'protocol/mieru/outbound.go',
-          )
-
-          for name in files:
-              destination = core / name
-              if destination.exists():
-                  raise SystemExit(f'Already exists: {name}')
-              destination.parent.mkdir(parents=True, exist_ok=True)
-              copy2(source / name, destination)
-              print('Added', name)
-
-          def replace_once(relative, old, new):
-              path = core / relative
-              data = path.read_text(encoding='utf-8')
-              count = data.count(old)
-              if count != 1:
-                  raise SystemExit(
-                      f'{relative}: expected one anchor, found {count}'
-                  )
-              path.write_text(
-                  data.replace(old, new, 1),
-                  encoding='utf-8'
-              )
-
-          replace_once(
-              'constant/proxy.go',
-              '\tTypeAnyTLS             = "anytls"\n',
-              '\tTypeAnyTLS             = "anytls"\n'
-              '\tTypeMieru              = "mieru"\n',
-          )
-
-          replace_once(
-              'constant/proxy.go',
-              '\tcase TypeAnyTLS:\n\t\treturn "AnyTLS"\n',
-              '\tcase TypeAnyTLS:\n\t\treturn "AnyTLS"\n'
-              '\tcase TypeMieru:\n\t\treturn "Mieru"\n',
-          )
-
-          replace_once(
-              'include/registry.go',
-              '\t"github.com/sagernet/sing-box/protocol/masque"\n',
-              '\t"github.com/sagernet/sing-box/protocol/masque"\n'
-              '\t"github.com/sagernet/sing-box/protocol/mieru"\n',
-          )
-
-          replace_once(
-              'include/registry.go',
-              '\tanytls.RegisterInbound(registry)\n',
-              '\tanytls.RegisterInbound(registry)\n'
-              '\tmieru.RegisterInbound(registry)\n',
-          )
-
-          replace_once(
-              'include/registry.go',
-              '\tanytls.RegisterOutbound(registry)\n',
-              '\tanytls.RegisterOutbound(registry)\n'
-              '\tmieru.RegisterOutbound(registry)\n',
-          )
-
-          print('Mieru integration applied.')
-          PY
-
-
-      - name: Fix Mieru UDP DNS resolution
-        run: |
-          cp personal/patches/mieru_dns*.go sing-box/protocol/mieru/
-
-          python3 - <<'PYFIX'
-          from pathlib import Path
-
-          p = Path("sing-box/protocol/mieru/outbound.go")
-          s = p.read_text()
-
-          anchor = "\tc := mieruclient.NewClient()"
-
-          assert s.count(anchor) == 1
-
-          code = """\tif options.Transport == "UDP" && M.IsDomainName(options.Server) {
-                  config.Resolver, err = newMieruDNSResolver(ctx, options.DialerOptions)
-                  if err != nil {
-                      return nil, err
-                  }
-              }
-          """
-
-          anchor = anchor.replace("\\t", "\t")
-          assert s.count(anchor) == 1
-          p.write_text(s.replace(anchor, code + anchor, 1))
-          PYFIX
-
-      - name: Install Mieru Go dependency
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
+      - name: Link exact tested sing-quic revision
         working-directory: sing-box
         run: |
-          go mod edit -require=github.com/enfein/mieru/v3@v3.38.0
+          set -euo pipefail
+          test "$(git -C ../sing-quic-refactor rev-parse HEAD)" = '6cdfcc2cb2fa6d395d5a9a3b04981667e20a95b8'
+          git tag -f v1.15.0-alpha.17
+          go mod edit "-replace=github.com/sagernet/sing-quic=$(realpath ../sing-quic-refactor)"
           go mod tidy
-          gofmt -w option/mieru.go protocol/mieru/*.go
+          go list -m -json github.com/sagernet/sing-quic | python3 -c 'import json,sys,pathlib; j=json.load(sys.stdin); assert pathlib.Path(j["Replace"]["Dir"]).resolve()==pathlib.Path("../sing-quic-refactor").resolve(), j; print(json.dumps(j, indent=2))'
+          go list -m github.com/sagernet/quic-go
           git diff --check
-          git status --short
-
-      - name: Compile-test Mieru and registry
+      - name: Compile-test core with modified QUIC library
         working-directory: sing-box
         run: |
-          go test -ldflags="-checklinkname=0" ./protocol/mieru ./option ./include
-
-      - name: Check Mieru JSON without Linux Cronet
+          go test -ldflags='-checklinkname=0' -tags with_quic ./protocol/hysteria ./protocol/hysteria2 ./protocol/tuic ./include
+      - name: Install official gomobile tools
         working-directory: sing-box
         run: |
-          cat > /tmp/mieru-build-check.json <<'JSON'
-          {
-            "log": {
-              "level": "warn"
-            },
-            "outbounds": [
-              {
-                "type": "mieru",
-                "tag": "test-mieru",
-                "server": "127.0.0.1",
-                "server_port": 29999,
-                "transport": "TCP",
-                "username": "test-user",
-                "password": "test-password"
-              }
-            ]
-          }
-          JSON
-
-          go run \
-            -tags with_quic,with_wireguard,with_utls,with_clash_api \
-            ./cmd/sing-box check \
-            -c /tmp/mieru-build-check.json
-
-      - name: Install gomobile
-        run: |
-          go install github.com/sagernet/gomobile/cmd/gomobile@v0.1.13
-          go install github.com/sagernet/gomobile/cmd/gobind@v0.1.13
+          make lib_install
           export PATH="$(go env GOPATH)/bin:$PATH"
           gomobile init
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-
       - name: Prepare Android library folder
-        run: |
-          mkdir -p sing-box-for-android/app/libs
-
-      - name: Build official sing-box Android libraries with Mieru
+        run: mkdir -p sing-box-for-android/app/libs
+      - name: Build Android libraries
         working-directory: sing-box
+        run: go run ./cmd/internal/build_libbox -target android
+      - name: Verify native libraries
         run: |
-          go run ./cmd/internal/build_libbox -target android
-
-      - name: Verify Android libraries
-        run: |
-          set -eu
-
+          set -euo pipefail
           for file in libbox.aar libbox-legacy.aar; do
-            test -s "sing-box-for-android/app/libs/$file"
-            echo "Verified $file"
-            unzip -l "sing-box-for-android/app/libs/$file" | grep 'classes.jar'
-            unzip -l "sing-box-for-android/app/libs/$file" | grep 'arm64-v8a'
+            archive="sing-box-for-android/app/libs/$file"
+            test -s "$archive"
+            unzip -tq "$archive"
+            unzip -Z1 "$archive" | grep -Fx classes.jar
+            unzip -Z1 "$archive" | grep 'jni/arm64-v8a/'
           done
-
-          unzip -p \
-            sing-box-for-android/app/libs/libbox.aar \
-            classes.jar > /tmp/sfa-libbox-classes.jar
-
-          test -s /tmp/sfa-libbox-classes.jar
-
-          jar tf /tmp/sfa-libbox-classes.jar \
-            | grep 'io/nekohasekai/libbox/' \
-            | head -n 10
-
-      - name: Set separate Android application ID
+      - name: Set separate test application ID
         run: |
           python3 - <<'PY'
           from pathlib import Path
-
-          path = Path('sing-box-for-android/app/build.gradle.kts')
-          data = path.read_text(encoding='utf-8')
-
+          root = Path('sing-box-for-android')
+          p = root / 'app/build.gradle.kts'
+          s = p.read_text()
           old = 'applicationId = "io.nekohasekai.sfa"'
-          new = 'applicationId = "io.nekohasekai.sfa.mieru"'
-
-          if data.count(old) != 1:
-              raise SystemExit('Original application ID not found once')
-
-          path.write_text(
-              data.replace(old, new, 1),
-              encoding='utf-8'
-          )
+          assert s.count(old) == 1, 'Unexpected applicationId'
+          p.write_text(s.replace(old, 'applicationId = "io.nekohasekai.sfa.quicv2"', 1))
+          p = root / 'version.properties'
+          s = p.read_text()
+          old = 'VERSION_NAME=1.15.0-alpha.17'
+          assert s.count(old) == 1, 'Unexpected Android version'
+          p.write_text(s.replace(old, old + '-quicv2', 1))
           PY
-
-      - name: Build SFA Android APK
+      - name: Build standard SFA APKs
         working-directory: sing-box-for-android
         run: |
           chmod +x gradlew
           ./gradlew :app:assembleOtherDebug --no-daemon
-
-      - name: Upload APK and build reports
-        if: always()
+      - name: Verify APK outputs
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          from zipfile import ZipFile
+          apks = list(Path('sing-box-for-android/app/build/outputs/apk/other/debug').glob('*.apk'))
+          assert apks, 'No APK files produced'
+          arm64 = False
+          for apk in apks:
+              with ZipFile(apk) as z:
+                  assert z.testzip() is None, apk
+                  assert 'AndroidManifest.xml' in z.namelist(), apk
+                  arm64 |= any(n.startswith('lib/arm64-v8a/') and n.endswith('/libbox.so') for n in z.namelist())
+              print(apk.name, apk.stat().st_size)
+          assert arm64, 'No arm64 APK with libbox.so'
+          PY
+      - name: Upload APKs
         uses: actions/upload-artifact@v4
         with:
-          name: SFA-Mieru-build-results
-          path: |
-            sing-box-for-android/app/build/outputs/apk/other/debug/*.apk
-            sing-box-for-android/build/reports/problems/**
-          if-no-files-found: warn
+          name: SFA-1.15-alpha17-quic-v2
+          path: sing-box-for-android/app/build/outputs/apk/other/debug/*.apk
+          if-no-files-found: error
           retention-days: 7
