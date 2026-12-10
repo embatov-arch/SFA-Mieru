@@ -151,3 +151,40 @@ func fmtBatchSize(n int) string {
 	}
 	return "batch64"
 }
+
+// The parser owns a separate payload allocation. Queueing and receiving must
+// preserve that allocation, even after the original decrypted input is reused.
+func TestDatagramBatchTransfer(t *testing.T) {
+	for _, batch := range []bool{false, true} {
+		q := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
+		input := []byte{1, 2, 3}
+		f, consumed, err := wire.NewFrameParser(true, false, false).ParseDatagramFrame(0x30, input, 1)
+		if err != nil || consumed != len(input) || len(f.Data) != len(input) {
+			t.Fatalf("parse: %d %v", consumed, err)
+		}
+		owned := f.Data
+		q.HandleDatagramFrame(f)
+		clear(input)
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		var got []byte
+		if batch {
+			var dst [64][]byte
+			n, err := q.ReceiveBatch(ctx, dst[:])
+			if err != nil || n != 1 {
+				cancel()
+				t.Fatal(n, err)
+			}
+			got = dst[0]
+		} else {
+			got, err = q.Receive(ctx)
+			if err != nil {
+				cancel()
+				t.Fatal(err)
+			}
+		}
+		cancel()
+		if len(got) != 3 || &got[0] != &owned[0] || got[0] != 1 || got[1] != 2 || got[2] != 3 {
+			t.Fatalf("payload copied or corrupted: %v", got)
+		}
+	}
+}

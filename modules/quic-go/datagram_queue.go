@@ -102,10 +102,10 @@ func (h *datagramQueue) Pop() {
 	}
 }
 
-// HandleDatagramFrame handles a received DATAGRAM frame.
+// HandleDatagramFrame takes ownership of the independently allocated payload
+// from the DATAGRAM parser. The caller must not modify it after this call.
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
-	data := make([]byte, len(f.Data))
-	copy(data, f.Data)
+	data := f.Data
 	var queued bool
 	h.rcvMx.Lock()
 	if len(h.rcvQueue) < maxDatagramRcvQueueLen {
