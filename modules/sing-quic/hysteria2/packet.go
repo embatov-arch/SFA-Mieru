@@ -156,18 +156,17 @@ func (c *udpPacketConn) FrontHeadroom() int {
 
 var _ N.FrontHeadroom = (*udpPacketConn)(nil)
 
-func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
-	defer buffer.Release()
+func (c *udpPacketConn) preparePacket(buffer *buf.Buffer, destination M.Socksaddr) (*udpMessage, error) {
 	select {
 	case <-c.ctx.Done():
-		return net.ErrClosed
+		return nil, net.ErrClosed
 	default:
 	}
 	if buffer.Len() > protocol.MaxUDPSize {
-		return &quic.DatagramTooLargeError{MaxDatagramPayloadSize: protocol.MaxUDPSize}
+		return nil, &quic.DatagramTooLargeError{MaxDatagramPayloadSize: protocol.MaxUDPSize}
 	}
 	if !destination.IsIP() && len(destination.Fqdn) > 255 {
-		return E.New("fqdn too long")
+		return nil, E.New("fqdn too long")
 	}
 	message := allocMessage()
 	*message = udpMessage{
@@ -177,9 +176,40 @@ func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr)
 		destination:   c.writeAddress.Get(destination, M.Socksaddr.String),
 		data:          buffer,
 	}
+	return message, nil
+}
+
+func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
+	defer buffer.Release()
+	message, err := c.preparePacket(buffer, destination)
+	if err != nil {
+		return err
+	}
 	defer message.release()
 	return sendUDPMessage(message, c.writePacket, c.nextPacketID)
 }
+
+func (c *udpPacketConn) batchWire(buffer *buf.Buffer, destination M.Socksaddr) []byte {
+	message, err := c.preparePacket(buffer, destination)
+	if err != nil {
+		return nil
+	}
+	defer message.release()
+	return udpcommon.BorrowPacked(buffer, message.headerSize(), message.writeHeader)
+}
+
+func (c *udpPacketConn) CreatePacketBatchWriter() (N.PacketBatchWriter, bool) {
+
+	return c, true
+}
+
+func (c *udpPacketConn) WritePacketBatch(buffers []*buf.Buffer, destinations []M.Socksaddr) error {
+
+	return udpcommon.WriteBatch(buffers, destinations, c.batchWire, c.quicConn.SendDatagrams, c.WritePacket)
+}
+
+var _ N.PacketBatchWriteCreator = (*udpPacketConn)(nil)
+var _ N.PacketBatchWriter = (*udpPacketConn)(nil)
 
 func (c *udpPacketConn) WriteTo(p []byte, addr net.Addr) (n int, err error) {
 	select {

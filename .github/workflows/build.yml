@@ -75,6 +75,7 @@ jobs:
         working-directory: sing-box
         run: |
           go test -race -count=1 -ldflags='-checklinkname=0' -run '^TestDatagram(Batch|TXBatch)' github.com/sagernet/quic-go
+          go test -race -count=1 -ldflags='-checklinkname=0' -run '^TestUDPBatch' github.com/sagernet/sing-quic/internal/udpcommon github.com/sagernet/sing-quic/hysteria github.com/sagernet/sing-quic/hysteria2 github.com/sagernet/sing-quic/tuic
           go test -race -count=1 -run '^TestLoopBatch' github.com/sagernet/sing-quic/internal/udprecv
           go test -count=1 -ldflags='-checklinkname=0' github.com/sagernet/sing-quic/hysteria github.com/sagernet/sing-quic/hysteria2 github.com/sagernet/sing-quic/tuic
           go test -ldflags='-checklinkname=0' -run '^$' -bench '^BenchmarkDatagram(Batch(Dequeue|Ingress)|TXBatchPack)$' -benchmem github.com/sagernet/quic-go

@@ -106,3 +106,41 @@ func TestUDPTransmitHeadroom(t *testing.T) {
 		data.Release()
 	}
 }
+
+func TestUDPBatchWriter(t *testing.T) {
+	c := &udpPacketConn{ctx: context.Background()}
+	if writer, ok := c.CreatePacketBatchWriter(); !ok || writer != c {
+		t.Fatal("batch writer unavailable")
+	}
+
+	stream := &udpPacketConn{udpStream: true}
+	if _, ok := stream.CreatePacketBatchWriter(); ok {
+		t.Fatal("stream mode unexpectedly exposes batch writer")
+	}
+
+	dest := M.ParseSocksaddr("203.0.113.1:443")
+	data := buf.NewSize(128)
+	defer data.Release()
+	data.Resize(c.FrontHeadroom(), 0)
+	data.Write([]byte{1, 2, 3})
+	original := data.Bytes()
+	message, err := c.preparePacket(data, dest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	size := message.headerSize()
+	expected := udpcommon.Pack(data, size, message.writeHeader)
+	defer expected.Release()
+	message.release()
+	wire := c.batchWire(data, dest)
+	if !bytes.Equal(wire, expected.Bytes()) {
+		t.Fatal("batch encoding differs")
+	}
+	if &wire[size] != &original[0] || !bytes.Equal(data.Bytes(), []byte{1, 2, 3}) || data.Start() != c.FrontHeadroom() {
+		t.Fatal("payload copied or changed")
+	}
+	short := buf.As([]byte{4, 5, 6})
+	if c.batchWire(short, dest) != nil {
+		t.Fatal("short headroom must use fallback")
+	}
+}
