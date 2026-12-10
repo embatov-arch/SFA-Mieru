@@ -49,43 +49,51 @@ func newDatagramQueue(hasData func(), logger utils.Logger, qlogger qlogwriter.Re
 // Up to 32 DATAGRAM frames will be queued.
 // Once that limit is reached, Add blocks until the queue size has reduced.
 func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
-	var waited bool
-	h.sendMx.Lock()
+	_, err := h.AddBatch([]*wire.DatagramFrame{f})
+	return err
+}
 
-	for {
-		// don't queue frames after the connection is closed
+func (h *datagramQueue) AddBatch(frames []*wire.DatagramFrame) (int, error) {
+	added := 0
+	waited := false
+	for added < len(frames) {
+		h.sendMx.Lock()
 		select {
 		case <-h.closed:
 			h.sendMx.Unlock()
-			return h.closeErr
+			return added, h.closeErr
 		default:
 		}
 
-		if h.sendQueue.Len() < maxDatagramSendQueueLen {
-			h.sendQueue.PushBack(f)
-			// A batch can free several slots but sent carries one wakeup.
-			// Pass it to another waiting producer while space remains.
+		available := maxDatagramSendQueueLen - h.sendQueue.Len()
+		if available > 0 {
+			n := min(available, len(frames)-added)
+			for _, f := range frames[added : added+n] {
+				h.sendQueue.PushBack(f)
+			}
+			added += n
 			if waited && h.sendQueue.Len() < maxDatagramSendQueueLen {
 				h.notifySendSpaceLocked()
 			}
 			h.sendMx.Unlock()
 			h.hasData()
-			return nil
+			continue
 		}
+
 		select {
-		case <-h.sent: // drain any stale notification, so we don't wake up immediately below
+		case <-h.sent:
 		default:
 		}
 		h.sendMx.Unlock()
-		// The queue is full. Wait until a frame is dequeued.
+
 		select {
 		case <-h.closed:
-			return h.closeErr
+			return added, h.closeErr
 		case <-h.sent:
 			waited = true
 		}
-		h.sendMx.Lock()
 	}
+	return added, nil
 }
 
 // Peek checks the front of the send queue without removing a frame.

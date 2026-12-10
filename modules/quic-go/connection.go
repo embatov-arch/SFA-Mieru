@@ -3244,9 +3244,51 @@ func (c *Conn) recordStreamPriorityUpdated(id protocol.StreamID, urgency int8, i
 // In addition, a datagram may be dropped before being sent out if the available packet size suddenly decreases.
 // If the payload is too large to be sent at the current time, a [DatagramTooLargeError] is returned.
 func (c *Conn) SendDatagram(p []byte) error {
+	f, err := c.newDatagramFrame(p)
+	if err != nil {
+		return err
+	}
+	return c.datagramQueue.Add(f)
+}
+
+// SendDatagrams queues a group using the existing TX queue.
+// It returns the number accepted before any error.
+func (c *Conn) SendDatagrams(packets [][]byte) (int, error) {
+	var frames [maxDatagramSendQueueLen]*wire.DatagramFrame
+	sent := 0
+	for sent < len(packets) {
+		count := min(len(frames), len(packets)-sent)
+		prepared := 0
+		var prepareErr error
+
+		for prepared < count {
+			frames[prepared], prepareErr = c.newDatagramFrame(packets[sent+prepared])
+			if prepareErr != nil {
+				break
+			}
+			prepared++
+		}
+
+		if prepared > 0 {
+			n, err := c.datagramQueue.AddBatch(frames[:prepared])
+			clear(frames[:prepared])
+			sent += n
+			if err != nil {
+				return sent, err
+			}
+		}
+
+		if prepareErr != nil {
+			return sent, prepareErr
+		}
+	}
+	return sent, nil
+}
+
+func (c *Conn) newDatagramFrame(p []byte) (*wire.DatagramFrame, error) {
 	maxDatagramFrameSize := c.peerMaxDatagramFrameSize(c.peerParams.Load())
 	if maxDatagramFrameSize <= 0 {
-		return errors.New("datagram support disabled")
+		return nil, errors.New("datagram support disabled")
 	}
 
 	f := &wire.DatagramFrame{DataLenPresent: true}
@@ -3258,11 +3300,11 @@ func (c *Conn) SendDatagram(p []byte) error {
 	)
 	// An empty DATAGRAM frame with a length field is 2 bytes.
 	if protocol.ByteCount(len(p)) > maxDataLen || maxDatagramFrameSize == 1 {
-		return &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
+		return nil, &DatagramTooLargeError{MaxDatagramPayloadSize: int64(maxDataLen)}
 	}
 	f.Data = make([]byte, len(p))
 	copy(f.Data, p)
-	return c.datagramQueue.Add(f)
+	return f, nil
 }
 
 // ReceiveDatagram gets a message received in a QUIC datagram, as specified in RFC 9221.

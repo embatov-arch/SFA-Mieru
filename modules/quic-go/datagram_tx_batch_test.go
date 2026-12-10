@@ -191,3 +191,87 @@ func BenchmarkDatagramTXBatchPack(b *testing.B) {
 		})
 	}
 }
+
+func TestDatagramTXBatchAdmission(t *testing.T) {
+	notifications := 0
+	q := newDatagramQueue(func() {
+		notifications++
+	}, utils.DefaultLogger, nil)
+
+	var frames [32]*wire.DatagramFrame
+	for i := range frames {
+		frames[i] = txBatchFrame(20, byte(i))
+	}
+
+	n, err := q.AddBatch(frames[:])
+	if n != 32 || err != nil || notifications != 1 {
+		t.Fatal(n, err, notifications)
+	}
+
+	if q.sendQueue.Len() != 32 {
+		t.Fatal("incorrect queue size")
+	}
+
+	for _, want := range frames {
+		if q.sendQueue.PopFront() != want {
+			t.Fatal("FIFO changed")
+		}
+	}
+
+	failure := errors.New("closed")
+	q.CloseWithError(failure)
+	n, err = q.AddBatch(frames[:])
+	if n != 0 || !errors.Is(err, failure) {
+		t.Fatal(n, err)
+	}
+}
+
+func TestDatagramTXBatchPartialAdmission(t *testing.T) {
+	q := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
+
+	for i := 0; i < 31; i++ {
+		if err := q.Add(txBatchFrame(1, byte(i))); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type result struct {
+		n   int
+		err error
+	}
+	done := make(chan result, 1)
+
+	go func() {
+		n, err := q.AddBatch([]*wire.DatagramFrame{
+			txBatchFrame(1, 31),
+			txBatchFrame(1, 32),
+		})
+		done <- result{n, err}
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		q.sendMx.Lock()
+		full := q.sendQueue.Len() == 32
+		q.sendMx.Unlock()
+		if full {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("batch did not fill available slot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	failure := errors.New("closed")
+	q.CloseWithError(failure)
+
+	select {
+	case got := <-done:
+		if got.n != 1 || !errors.Is(got.err, failure) {
+			t.Fatal(got)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("blocked batch did not exit")
+	}
+}
