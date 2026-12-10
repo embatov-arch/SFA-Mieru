@@ -167,6 +167,12 @@ func (c *udpPacketConn) ReadFrom(p []byte) (n int, addr net.Addr, err error) {
 	}
 }
 
+func (c *udpPacketConn) FrontHeadroom() int {
+	return 64
+}
+
+var _ N.FrontHeadroom = (*udpPacketConn)(nil)
+
 func (c *udpPacketConn) WritePacket(buffer *buf.Buffer, destination M.Socksaddr) error {
 	defer buffer.Release()
 	select {
