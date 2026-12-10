@@ -39,8 +39,9 @@ func parseDatagramFrame(b []byte, typ FrameType, _ protocol.Version) (*DatagramF
 	} else {
 		length = uint64(len(b))
 	}
-	f.Data = make([]byte, length)
-	copy(f.Data, b)
+	// Borrow the decrypted input only for synchronous frame handling.
+	// The receive queue must acquire independent storage before returning.
+	f.Data = b[:length:length]
 	return f, startLen - len(b) + int(length), nil
 }
 

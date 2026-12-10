@@ -7,4 +7,4 @@
 
 The imported trees retain their upstream license and source files. The Android workflow uses local Go module replacements, not the original experimental GitHub repositories.
 
-- quic-go: https://github.com/SagerNet/quic-go at 65dfae751cb1479acf32bfdcb1d87af4bdf0a398; local patches: batch receive; transfer the parser-owned DATAGRAM payload to the receive queue without a second copy.
+- quic-go: https://github.com/SagerNet/quic-go at 65dfae751cb1479acf32bfdcb1d87af4bdf0a398; local patches: batch receive; borrow the decrypted DATAGRAM payload synchronously during parsing; make one independent copy only on receive queue admission. No packet-pool lifetime changes.

@@ -116,6 +116,8 @@ func (p *FrameParser) ParseAckFrame(frameType FrameType, data []byte, encLevel p
 	return p.ackFrame, l, nil
 }
 
+// ParseDatagramFrame returns a payload view valid only while data remains valid.
+// A consumer retaining the payload must copy it before the input is reused.
 func (p *FrameParser) ParseDatagramFrame(frameType FrameType, data []byte, v protocol.Version) (*DatagramFrame, int, error) {
 	f, l, err := parseDatagramFrame(data, frameType, v)
 	if err != nil {

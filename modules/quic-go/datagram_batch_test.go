@@ -152,8 +152,8 @@ func fmtBatchSize(n int) string {
 	return "batch64"
 }
 
-// The parser owns a separate payload allocation. Queueing and receiving must
-// preserve that allocation, even after the original decrypted input is reused.
+// The parser borrows the input. Only the queue creates independent storage.
+// Dequeue must preserve that storage after the original input is reused.
 func TestDatagramBatchTransfer(t *testing.T) {
 	for _, batch := range []bool{false, true} {
 		q := newDatagramQueue(func() {}, utils.DefaultLogger, nil)
@@ -162,8 +162,14 @@ func TestDatagramBatchTransfer(t *testing.T) {
 		if err != nil || consumed != len(input) || len(f.Data) != len(input) {
 			t.Fatalf("parse: %d %v", consumed, err)
 		}
-		owned := f.Data
+		if &f.Data[0] != &input[0] || cap(f.Data) != len(f.Data) {
+			t.Fatal("parser copied payload or exposed excess capacity")
+		}
 		q.HandleDatagramFrame(f)
+		owned := q.rcvQueue[0]
+		if &owned[0] == &input[0] {
+			t.Fatal("queue retained borrowed input")
+		}
 		clear(input)
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		var got []byte
@@ -186,5 +192,66 @@ func TestDatagramBatchTransfer(t *testing.T) {
 		if len(got) != 3 || &got[0] != &owned[0] || got[0] != 1 || got[1] != 2 || got[2] != 3 {
 			t.Fatalf("payload copied or corrupted: %v", got)
 		}
+	}
+}
+
+func TestDatagramBatchDropWithoutPayloadAllocation(t *testing.T) {
+	logger := utils.DefaultLogger.WithPrefix("datagram-test")
+	logger.SetLogLevel(utils.LogLevelNothing)
+	q := newDatagramQueue(func() {}, logger, nil)
+	q.rcvQueue = make([][]byte, maxDatagramRcvQueueLen)
+	f := &wire.DatagramFrame{Data: make([]byte, 1200)}
+	if n := testing.AllocsPerRun(1000, func() { q.HandleDatagramFrame(f) }); n != 0 {
+		t.Fatalf("full queue allocated: %v", n)
+	}
+	if len(q.rcvQueue) != maxDatagramRcvQueueLen {
+		t.Fatal("queue exceeded its limit")
+	}
+}
+
+func TestDatagramBatchBorrowedFrameBounds(t *testing.T) {
+	parser := wire.NewFrameParser(true, false, false)
+	// Length-prefixed payload followed by an unrelated frame byte.
+	input := []byte{2, 11, 22, 1}
+	f, consumed, err := parser.ParseDatagramFrame(0x31, input, 1)
+	if err != nil || consumed != 3 || len(f.Data) != 2 || cap(f.Data) != 2 || &f.Data[0] != &input[1] {
+		t.Fatalf("invalid payload view: %v %d %v", f, consumed, err)
+	}
+	if _, _, err := parser.ParseDatagramFrame(0x31, []byte{3, 11}, 1); err == nil {
+		t.Fatal("accepted truncated datagram")
+	}
+}
+
+func BenchmarkDatagramBatchIngress(b *testing.B) {
+	for _, name := range []string{"accepted", "full"} {
+		b.Run(name, func(b *testing.B) {
+			logger := utils.DefaultLogger.WithPrefix("datagram-bench")
+			logger.SetLogLevel(utils.LogLevelNothing)
+			q := newDatagramQueue(func() {}, logger, nil)
+			parser := wire.NewFrameParser(true, false, false)
+			input := make([]byte, 1200)
+			var slots [128][]byte
+			ctx := context.Background()
+			if name == "full" {
+				q.rcvQueue = slots[:]
+			}
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				f, _, err := parser.ParseDatagramFrame(0x30, input, 1)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if name == "accepted" {
+					q.rcvQueue = slots[:0]
+				}
+				q.HandleDatagramFrame(f)
+				if name == "accepted" {
+					if _, err := q.Receive(ctx); err != nil {
+						b.Fatal(err)
+					}
+				}
+			}
+		})
 	}
 }

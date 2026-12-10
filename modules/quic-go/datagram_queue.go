@@ -102,13 +102,14 @@ func (h *datagramQueue) Pop() {
 	}
 }
 
-// HandleDatagramFrame takes ownership of the independently allocated payload
-// from the DATAGRAM parser. The caller must not modify it after this call.
+// HandleDatagramFrame copies the borrowed payload only if the queue can accept
+// it. The caller may reuse the decrypted input as soon as this method returns.
 func (h *datagramQueue) HandleDatagramFrame(f *wire.DatagramFrame) {
-	data := f.Data
 	var queued bool
 	h.rcvMx.Lock()
 	if len(h.rcvQueue) < maxDatagramRcvQueueLen {
+		data := make([]byte, len(f.Data))
+		copy(data, f.Data)
 		h.rcvQueue = append(h.rcvQueue, data)
 		queued = true
 		select {
