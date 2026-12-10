@@ -6,7 +6,7 @@ import (
 )
 
 func (c *Client) loopMessages(conn *clientQUICConnection) {
-	err := udprecv.Loop(c.ctx, conn.quicConn.ReceiveDatagram, func(message []byte) error {
+	err := udprecv.LoopBatch(c.ctx, conn.quicConn.ReceiveDatagrams, func(message []byte) error {
 		return c.handleMessage(conn, message)
 	})
 	conn.closeWithError(err)

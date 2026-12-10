@@ -1,6 +1,7 @@
 package tuic
 
 import (
+	"github.com/sagernet/sing-quic/internal/udprecv"
 	"github.com/sagernet/sing/common"
 	"github.com/sagernet/sing/common/auth"
 	"github.com/sagernet/sing/common/canceler"
@@ -14,18 +15,8 @@ func (s *serverSession[U]) loopMessages() {
 		return
 	case <-s.authDone:
 	}
-	for {
-		message, err := s.quicConn.ReceiveDatagram(s.ctx)
-		if err != nil {
-			s.closeWithError(E.Cause(err, "receive message"))
-			return
-		}
-		hErr := s.handleMessage(message)
-		if hErr != nil {
-			s.closeWithError(E.Cause(hErr, "handle message"))
-			return
-		}
-	}
+	err := udprecv.LoopBatch(s.ctx, s.quicConn.ReceiveDatagrams, s.handleMessage)
+	s.closeWithError(err)
 }
 
 func (s *serverSession[U]) handleMessage(data []byte) error {

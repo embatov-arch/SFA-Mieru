@@ -6,3 +6,5 @@
 - Android UI: SagerNet/sing-box-for-android at c9ca21f80d058662ad023b7c4d5997cc621d8a5d
 
 The imported trees retain their upstream license and source files. The Android workflow uses local Go module replacements, not the original experimental GitHub repositories.
+
+- quic-go: https://github.com/SagerNet/quic-go at 65dfae751cb1479acf32bfdcb1d87af4bdf0a398; local patch: batch receive only, existing payload ownership unchanged.

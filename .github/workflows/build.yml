@@ -55,16 +55,25 @@ jobs:
           git tag -f v1.15.0-alpha.17
           go mod edit "-replace=github.com/sagernet/sing-tun=$(realpath ../modules/sing-tun)"
           go mod edit "-replace=github.com/sagernet/sing-quic=$(realpath ../modules/sing-quic)"
+          go mod edit "-replace=github.com/sagernet/quic-go=$(realpath ../modules/quic-go)"
           go mod tidy
           go list -m -json github.com/sagernet/sing-tun github.com/sagernet/sing-quic
           test "$(go list -m -f '{{.Replace.Dir}}' github.com/sagernet/sing-tun)" = "$(realpath ../modules/sing-tun)"
           test "$(go list -m -f '{{.Replace.Dir}}' github.com/sagernet/sing-quic)" = "$(realpath ../modules/sing-quic)"
+          test "$(go list -m -f '{{.Replace.Dir}}' github.com/sagernet/quic-go)" = "$(realpath ../modules/quic-go)"
           git diff --check
       - name: Check tested TUN and QUIC in the final dependency graph
         working-directory: sing-box
         run: |
           go test -count=1 -run '^(TestGoUDPHeaderPaths|TestGoUDPChecksumTemplate|TestSharedPacketContext|TestSharedNATContext)$' github.com/sagernet/sing-tun
           go test -ldflags='-checklinkname=0' -tags with_quic ./protocol/hysteria ./protocol/hysteria2 ./protocol/tuic ./include
+      - name: Test shared Datagram batch receive
+        working-directory: sing-box
+        run: |
+          go test -race -count=1 -ldflags='-checklinkname=0' -run '^TestDatagramBatch' github.com/sagernet/quic-go
+          go test -race -count=1 -run '^TestLoopBatch' github.com/sagernet/sing-quic/internal/udprecv
+          go test -count=1 -ldflags='-checklinkname=0' github.com/sagernet/sing-quic/hysteria github.com/sagernet/sing-quic/hysteria2 github.com/sagernet/sing-quic/tuic
+          go test -ldflags='-checklinkname=0' -run '^$' -bench '^BenchmarkDatagramBatchDequeue$' -benchmem github.com/sagernet/quic-go
       - name: Install official gomobile tools
         working-directory: sing-box
         run: |
@@ -120,7 +129,7 @@ jobs:
           s = p.read_text()
           old = 'VERSION_NAME=1.15.0-alpha.17'
           assert s.count(old) == 1, 'Unexpected Android version'
-          p.write_text(s.replace(old, old + '-unified', 1))
+          p.write_text(s.replace(old, old + '-unified-batch-rx1', 1))
           PY
       - name: Build signed ARM64 Release APK
         working-directory: sing-box-for-android
@@ -158,7 +167,7 @@ jobs:
                       i = z.getinfo(n)
                       print(n, 'compressed', i.compress_size, 'uncompressed', i.file_size)
           Path('dist').mkdir(exist_ok=True)
-          dst = Path('dist/SFA-1.15.0-alpha.17-unified-arm64-v8a.apk')
+          dst = Path('dist/SFA-1.15.0-alpha.17-unified-batch-rx1-arm64-v8a.apk')
           shutil.copy2(apk, dst)
           print('APK bytes:', dst.stat().st_size)
           print('Official alpha.17 ARM64 bytes: 36514063')
@@ -173,7 +182,7 @@ jobs:
       - name: Upload single ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: SFA-1.15-alpha17-unified-arm64-release
+          name: SFA-1.15-alpha17-unified-batch-rx1-arm64-release
           path: dist/*.apk
           if-no-files-found: error
           compression-level: 0
