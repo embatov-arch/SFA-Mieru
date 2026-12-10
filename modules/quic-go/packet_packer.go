@@ -765,66 +765,7 @@ func (p *packetPacker) composeNextPacket(
 		}
 	}
 
-	var lastDatagram *wire.DatagramFrame
-	if p.datagramQueue != nil {
-		for {
-			f := p.datagramQueue.Peek()
-			if f == nil {
-				break
-			}
-			size := f.Length(v)
-			if size > maxPayloadSize-pl.length {
-				// The DATAGRAM frame might still fit without the length field.
-				// In that case, less than MinStreamFrameSize bytes would then remain, so no STREAM frames
-				// will be packed, and the DATAGRAM frame will be the last frame in the packet.
-				f.DataLenPresent = false
-				size = f.Length(v)
-			}
-			// RFC 9221, Section 3: DATAGRAM frames MUST NOT be larger than the peer's max_datagram_frame_size.
-			// Frames queued during 0-RTT can exceed it if the server rejected 0-RTT and reduced the limit.
-			tooLarge := size > p.maxDatagramFrameSize
-			if !tooLarge && size <= maxPayloadSize-pl.length { // DATAGRAM frame fits
-				p.datagramQueue.Pop()
-				p.peekTimes = 0
-				pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
-				pl.numDatagramFrames++
-				pl.length += size
-				lastDatagram = f
-				if !f.DataLenPresent {
-					// This DATAGRAM frame only fit without the length field, so it has to be the last frame in the packet.
-					break
-				}
-			} else if tooLarge || (pl.ack == nil && len(pl.frames) == 0) {
-				// The DATAGRAM frame exceeds the peer's limit,
-				// or it doesn't fit and the packet doesn't contain an ACK or any other frames.
-				// Discard this frame. There's no point in retrying this in the next packet,
-				// as it's unlikely that the available packet size will increase.
-				p.datagramQueue.Pop()
-				p.peekTimes = 0
-				if p.qlogger != nil {
-					p.qlogger.RecordEvent(qlog.DatagramDropped{
-						Direction: qlog.DirectionSending,
-						Raw:       qlog.RawInfo{Length: len(f.Data), PayloadLength: qlog.OmitLength},
-						Trigger:   "too_large",
-					})
-				}
-			} else {
-				p.peekTimes++
-				if p.peekTimes > DatagramFrameMaxPeekTimes {
-					if p.datagramQueue.logger.Debug() {
-						p.datagramQueue.logger.Debugf("Discarded DATAGRAM frame (%d bytes payload)", len(f.Data))
-					}
-					p.datagramQueue.Pop()
-					p.peekTimes = 0
-					continue
-				}
-				// The DATAGRAM frame will be sent in a later packet.
-				// It might not be the last frame in that packet, so it needs the length field.
-				f.DataLenPresent = true
-				break
-			}
-		}
-	}
+	lastDatagram := p.appendDatagrams(&pl, maxPayloadSize, v)
 
 	if hasData {
 		var lengthAdded protocol.ByteCount
@@ -866,6 +807,82 @@ func (p *packetPacker) composeNextPacket(
 		pl.length += lastDatagram.Length(v)
 	}
 	return pl
+}
+
+// appendDatagrams selects a group for the current QUIC packet under a single
+// send-queue lock. It never waits for a group or removes a deferred frame.
+func (p *packetPacker) appendDatagrams(pl *payload, maxPayloadSize protocol.ByteCount, v protocol.Version) *wire.DatagramFrame {
+	q := p.datagramQueue
+	if q == nil {
+		return nil
+	}
+	q.sendMx.Lock()
+	before := q.sendQueue.Len()
+	defer func() {
+		if q.sendQueue.Len() < before {
+			q.notifySendSpaceLocked()
+		}
+		q.sendMx.Unlock()
+	}()
+	var lastDatagram *wire.DatagramFrame
+	for {
+		if q.sendQueue.Empty() {
+			break
+		}
+		f := q.sendQueue.PeekFront()
+		size := f.Length(v)
+		if size > maxPayloadSize-pl.length {
+			// The DATAGRAM frame might still fit without the length field.
+			// In that case, less than MinStreamFrameSize bytes would then remain, so no STREAM frames
+			// will be packed, and the DATAGRAM frame will be the last frame in the packet.
+			f.DataLenPresent = false
+			size = f.Length(v)
+		}
+		// RFC 9221, Section 3: DATAGRAM frames MUST NOT be larger than the peer's max_datagram_frame_size.
+		// Frames queued during 0-RTT can exceed it if the server rejected 0-RTT and reduced the limit.
+		tooLarge := size > p.maxDatagramFrameSize
+		if !tooLarge && size <= maxPayloadSize-pl.length { // DATAGRAM frame fits
+			q.sendQueue.PopFront()
+			p.peekTimes = 0
+			pl.frames = append(pl.frames, ackhandler.Frame{Frame: f})
+			pl.numDatagramFrames++
+			pl.length += size
+			lastDatagram = f
+			if !f.DataLenPresent {
+				// This DATAGRAM frame only fit without the length field, so it has to be the last frame in the packet.
+				break
+			}
+		} else if tooLarge || (pl.ack == nil && len(pl.frames) == 0) {
+			// The DATAGRAM frame exceeds the peer's limit,
+			// or it doesn't fit and the packet doesn't contain an ACK or any other frames.
+			// Discard this frame. There's no point in retrying this in the next packet,
+			// as it's unlikely that the available packet size will increase.
+			q.sendQueue.PopFront()
+			p.peekTimes = 0
+			if p.qlogger != nil {
+				p.qlogger.RecordEvent(qlog.DatagramDropped{
+					Direction: qlog.DirectionSending,
+					Raw:       qlog.RawInfo{Length: len(f.Data), PayloadLength: qlog.OmitLength},
+					Trigger:   "too_large",
+				})
+			}
+		} else {
+			p.peekTimes++
+			if p.peekTimes > DatagramFrameMaxPeekTimes {
+				if q.logger.Debug() {
+					q.logger.Debugf("Discarded DATAGRAM frame (%d bytes payload)", len(f.Data))
+				}
+				q.sendQueue.PopFront()
+				p.peekTimes = 0
+				continue
+			}
+			// The DATAGRAM frame will be sent in a later packet.
+			// It might not be the last frame in that packet, so it needs the length field.
+			f.DataLenPresent = true
+			break
+		}
+	}
+	return lastDatagram
 }
 
 func (p *packetPacker) PackPTOProbePacket(

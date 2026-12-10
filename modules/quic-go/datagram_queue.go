@@ -49,6 +49,7 @@ func newDatagramQueue(hasData func(), logger utils.Logger, qlogger qlogwriter.Re
 // Up to 32 DATAGRAM frames will be queued.
 // Once that limit is reached, Add blocks until the queue size has reduced.
 func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
+	var waited bool
 	h.sendMx.Lock()
 
 	for {
@@ -62,6 +63,11 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 
 		if h.sendQueue.Len() < maxDatagramSendQueueLen {
 			h.sendQueue.PushBack(f)
+			// A batch can free several slots but sent carries one wakeup.
+			// Pass it to another waiting producer while space remains.
+			if waited && h.sendQueue.Len() < maxDatagramSendQueueLen {
+				h.notifySendSpaceLocked()
+			}
 			h.sendMx.Unlock()
 			h.hasData()
 			return nil
@@ -76,13 +82,14 @@ func (h *datagramQueue) Add(f *wire.DatagramFrame) error {
 		case <-h.closed:
 			return h.closeErr
 		case <-h.sent:
+			waited = true
 		}
 		h.sendMx.Lock()
 	}
 }
 
-// Peek gets the next DATAGRAM frame for sending.
-// If actually sent out, Pop needs to be called before the next call to Peek.
+// Peek checks the front of the send queue without removing a frame.
+// Used by the connection loop for its app-limited check.
 func (h *datagramQueue) Peek() *wire.DatagramFrame {
 	h.sendMx.Lock()
 	defer h.sendMx.Unlock()
@@ -92,10 +99,9 @@ func (h *datagramQueue) Peek() *wire.DatagramFrame {
 	return h.sendQueue.PeekFront()
 }
 
-func (h *datagramQueue) Pop() {
-	h.sendMx.Lock()
-	defer h.sendMx.Unlock()
-	_ = h.sendQueue.PopFront()
+// notifySendSpaceLocked wakes a producer after one or more slots were freed.
+// sendMx must be held.
+func (h *datagramQueue) notifySendSpaceLocked() {
 	select {
 	case h.sent <- struct{}{}:
 	default:

@@ -74,10 +74,10 @@ jobs:
       - name: Test shared Datagram batch receive
         working-directory: sing-box
         run: |
-          go test -race -count=1 -ldflags='-checklinkname=0' -run '^TestDatagramBatch' github.com/sagernet/quic-go
+          go test -race -count=1 -ldflags='-checklinkname=0' -run '^TestDatagram(Batch|TXBatch)' github.com/sagernet/quic-go
           go test -race -count=1 -run '^TestLoopBatch' github.com/sagernet/sing-quic/internal/udprecv
           go test -count=1 -ldflags='-checklinkname=0' github.com/sagernet/sing-quic/hysteria github.com/sagernet/sing-quic/hysteria2 github.com/sagernet/sing-quic/tuic
-          go test -ldflags='-checklinkname=0' -run '^$' -bench '^BenchmarkDatagramBatch(Dequeue|Ingress)$' -benchmem github.com/sagernet/quic-go
+          go test -ldflags='-checklinkname=0' -run '^$' -bench '^BenchmarkDatagram(Batch(Dequeue|Ingress)|TXBatchPack)$' -benchmem github.com/sagernet/quic-go
       - name: Install official gomobile tools
         if: github.event_name == 'workflow_dispatch'
         working-directory: sing-box
