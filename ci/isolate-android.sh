@@ -28,6 +28,11 @@ done
 ARCHIVES=("$NGSSL" "$NG" "$SSL" "$CRYPTO" "$CXXSTATIC" "$CXXABI")
 UNWIND=$("$CC" -print-file-name=libunwind.a)
 if [ -f "$UNWIND" ]; then ARCHIVES+=("$UNWIND"); fi
+sudo apt-get update -qq
+sudo apt-get install -y lld
+LD=/usr/bin/ld.lld
+"$LD" --version
+"$LD" --help | grep -- --force-group-allocation
 "$LD" -r --force-group-allocation -o "$D/combined.o" "$D/engine.o" \
   --start-group "${ARCHIVES[@]}" --end-group
 "$OBJ" --keep-global-symbols="$D/exports.txt" "$D/combined.o" "$D/private.o"
