@@ -52,6 +52,22 @@ jobs:
           export PATH="$(go env GOPATH)/bin:$PATH"
           gomobile init
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Preserve installed test application ID
+        run: python3 ci/android-app.py
+      - name: Check APK signing configuration before expensive compilation
+        env:
+          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
+          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          : "${SFA_KEYSTORE:?Missing signing keystore secret}"
+          : "${SFA_PASSWORD:?Missing signing password secret}"
+          umask 077
+          k=$(mktemp)
+          trap 'rm -f "$k"' EXIT
+          printf '%s' "$SFA_KEYSTORE" | base64 -d > "$k"
+          keytool -list -keystore "$k" -storepass:env SFA_PASSWORD -alias sfa-quic >/dev/null
+          echo 'SIGNING_PREFLIGHT=PASS'
       - name: Build pinned native dependencies for Android ARM64
         run: bash ci/native-build.sh android
       - name: Build Android ARM64 libbox with ngtcp2
@@ -69,9 +85,17 @@ jobs:
           test -s "$a"
           unzip -tq "$a"
           unzip -Z1 "$a" | grep -Fx classes.jar
-          unzip -Z1 "$a" | grep 'jni/arm64-v8a/libbox.so'
-      - name: Preserve installed test application ID
-        run: python3 ci/android-app.py
+          unzip -Z1 "$a" | grep -Fx 'jni/arm64-v8a/libbox.so'
+          so=$(mktemp)
+          trap 'rm -f "$so"' EXIT
+          unzip -p "$a" jni/arm64-v8a/libbox.so > "$so"
+          elf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$elf" -h "$so" | grep -E 'Machine:[[:space:]]+AArch64'
+          "$elf" -d "$so" | tee /tmp/mirzaquic-libbox-dynamic.txt
+          if grep -Eq 'NEEDED.*\[(libssl|libcrypto|libngtcp2|libc\+\+_shared)[^]]*\]' /tmp/mirzaquic-libbox-dynamic.txt; then
+            echo 'Unexpected shared crypto/C++ dependency' >&2; exit 1
+          fi
+          echo 'LIBBOX_ELF=PASS'
       - name: Build signed ARM64 Release APK
         working-directory: sing-box-for-android
         env:

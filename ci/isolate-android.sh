@@ -28,6 +28,12 @@ done
 ARCHIVES=("$NGSSL" "$NG" "$SSL" "$CRYPTO" "$CXXSTATIC" "$CXXABI")
 UNWIND=$("$CC" -print-file-name=libunwind.a)
 if [ -f "$UNWIND" ]; then ARCHIVES+=("$UNWIND"); fi
+# NDK compiler-rt supplies outlined ARM64 atomics, integer arithmetic,
+# and emulated TLS. Resolve these before symbol localization as well.
+BUILTINS=$("$CC" -print-libgcc-file-name)
+test -f "$BUILTINS"
+ARCHIVES+=("$BUILTINS")
+printf 'ANDROID_COMPILER_RT=%s\n' "$BUILTINS"
 sudo apt-get update -qq
 sudo apt-get install -y lld
 LD=/usr/bin/ld.lld
@@ -40,16 +46,27 @@ LD=/usr/bin/ld.lld
   | awk '{print $1}' | LC_ALL=C sort -u > "$D/actual-exports.txt"
 diff -u "$D/exports.txt" "$D/actual-exports.txt"
 "$NM" --undefined-only "$D/private.o" > "$D/undefined.txt"
+# Do not weaken this check: even optional crypto hooks must not resolve
+# against Cronet. The pinned source now uses its default allocator.
 # Never allow unresolved BoringSSL/ngtcp2 calls to bind to Cronet by accident.
 if grep -Eq '[[:space:]](SSL_|TLS_|EVP_|CRYPTO_|ERR_|X509_|BIO_|OPENSSL_|ngtcp2_|_ZN4bssl)' "$D/undefined.txt"; then
   cat "$D/undefined.txt" >&2
   echo 'Unresolved private crypto/QUIC symbols' >&2; exit 1
+fi
+# The ARM64 builtins that the previous real build reported must be resolved
+# inside this object, not accidentally picked from the other C++ runtime.
+if grep -Eq '[[:space:]](__aarch64_[[:alnum:]_]+|__emutls_get_address|__lttf2|__udivti3|__umodti3)$' "$D/undefined.txt"; then
+  cat "$D/undefined.txt" >&2
+  echo 'Unresolved ARM64 compiler runtime symbols' >&2; exit 1
 fi
 "$AR" rcs "$D/libmirzaquic-private.a" "$D/private.o"
 # Link the complete private object with Android system libraries once before
 # gomobile; this detects unresolved runtime dependencies early.
 "$CC" -shared -Wl,--no-undefined -Wl,--whole-archive "$D/libmirzaquic-private.a" \
   -Wl,--no-whole-archive -ldl -lm -llog -o "$D/link-check.so"
+"$BIN/llvm-readelf" -h "$D/link-check.so" > "$D/link-check.elf.txt"
+grep -Eq 'Machine:[[:space:]]+AArch64' "$D/link-check.elf.txt"
+cat "$D/link-check.elf.txt"
 # The engine is already in the archive: do not let cgo compile it a second time.
 # The checkout is disposable and the tracked original remains in Git.
 mv "$ENGINE" "$D/engine.c.saved"

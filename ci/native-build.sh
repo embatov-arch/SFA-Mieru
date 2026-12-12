@@ -30,6 +30,11 @@ case "$TARGET" in
   ;;
  *) echo "Unknown target: $TARGET" >&2; exit 2 ;;
 esac
+# Use the upstream default allocator without process-wide weak hooks that
+# could otherwise accidentally bind to Cronet's copy of BoringSSL.
+if [ "$TARGET" = android ]; then
+  python3 "$ROOT/ci/boringssl-private-allocator.py" "$W/src/boringssl/crypto/mem.cc"
+fi
 cmake -S "$W/src/boringssl" -B "$W/build/boringssl" -G Ninja "${COMMON[@]}" "${EXTRA[@]}" -DBUILD_SHARED_LIBS=OFF
 cmake --build "$W/build/boringssl" --target ssl crypto --parallel "$(nproc)"
 SSL=$(find "$W/build/boringssl" -name libssl.a -type f -print -quit)
