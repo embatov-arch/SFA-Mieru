@@ -48,8 +48,14 @@ NG="$W/install/lib/libngtcp2.a"
 NGSSL="$W/install/lib/libngtcp2_crypto_boringssl.a"
 test -f "$NG" && test -f "$NGSSL"
 sha256sum "$NG" "$NGSSL" "$SSL" "$CRYPTO"
+if [ "$TARGET" = android ]; then
+  bash "$ROOT/ci/isolate-android.sh" "$W" "$NGSSL" "$NG" "$SSL" "$CRYPTO" "$CXXSTATIC" "$CXXABI"
+  LINK_FLAGS="$W/build/mirzaquic-private/libmirzaquic-private.a -ldl -lm -llog"
+else
+  LINK_FLAGS="$NGSSL $NG $SSL $CRYPTO $RUNTIME"
+fi
 {
  printf 'CGO_CFLAGS=-O3 -I%s/include -I%s/include\n' "$W/install" "$W/src/boringssl"
- printf 'CGO_LDFLAGS=%s %s %s %s %s\n' "$NGSSL" "$NG" "$SSL" "$CRYPTO" "$RUNTIME"
+ printf 'CGO_LDFLAGS=%s\n' "$LINK_FLAGS"
 } > "$W/cgo.env"
 cat "$W/cgo.env" >> "${GITHUB_ENV:?Run in GitHub Actions}"
