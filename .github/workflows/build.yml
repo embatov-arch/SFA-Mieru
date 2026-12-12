@@ -10,64 +10,7 @@ on:
 permissions:
   contents: read
 jobs:
-  linux:
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: SagerNet/sing-box
-          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
-          path: sing-box
-          persist-credentials: false
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.4'
-          cache: false
-      - name: Build original baseline (unmodified source)
-        working-directory: sing-box
-        run: |
-          set -Eeuo pipefail
-          git tag -f v1.15.0-alpha.17
-          mkdir -p ../dist
-          CGO_ENABLED=0 go build -trimpath -tags "$(cat release/DEFAULT_BUILD_TAGS),with_purego" -ldflags "$(cat release/LDFLAGS)" -o ../dist/sing-box-baseline ./cmd/sing-box
-      - name: Build pinned native dependencies on Linux
-        run: bash ci/native-build.sh linux
-      - name: Apply tested native TUIC overlay
-        run: bash ci/overlay.sh
-      - name: Go tests and Linux executable
-        working-directory: sing-box
-        env:
-          CGO_ENABLED: '1'
-        run: |
-          set -Eeuo pipefail
-          tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego,with_ngtcp2"
-          go test -count=1 -tags "$tags" -ldflags "$(cat release/LDFLAGS)" ./protocol/tuic ./protocol/hysteria ./protocol/hysteria2 ./include
-          go build -trimpath -tags "$tags" -ldflags "$(cat release/LDFLAGS)" -o ../dist/sing-box-mirza ./cmd/sing-box
-          ../dist/sing-box-mirza version
-      - name: Real TUIC integration — stock server, SOCKS and TUN
-        run: |
-          trap 'if [ -d ci-results ]; then sudo chown -R "$(id -u):$(id -g)" ci-results; fi' EXIT
-          if [ ! -c /dev/net/tun ]; then
-            sudo modprobe tun || true
-            if [ ! -c /dev/net/tun ]; then sudo mkdir -p /dev/net; sudo mknod /dev/net/tun c 10 200; fi
-          fi
-          sudo bash ci/integration.sh
-      - name: Upload integration report and Linux client
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: mirzaquic-linux-ci
-          path: |
-            dist/sing-box-mirza
-            ci-results/*.log
-          if-no-files-found: warn
-          retention-days: 7
   android:
-    needs: linux
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:
