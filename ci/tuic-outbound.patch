@@ -1,0 +1,20 @@
+--- a/protocol/tuic/outbound.go
++++ b/protocol/tuic/outbound.go
+@@ -27,7 +27,7 @@
+ )
+ 
+ func RegisterOutbound(registry *outbound.Registry) {
+-	outbound.Register[option.TUICOutboundOptions](registry, C.TypeTUIC, NewOutbound)
++	outbound.Register[option.TUICOutboundOptions](registry, C.TypeTUIC, NewMirzaOutbound)
+ }
+ 
+ var (
+@@ -39,7 +39,7 @@
+ type Outbound struct {
+ 	outbound.Adapter
+ 	logger    logger.ContextLogger
+-	client    *tuic.Client
++	client    tuicOutboundClient
+ 	udpStream bool
+ }
+ 

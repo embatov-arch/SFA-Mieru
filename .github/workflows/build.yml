@@ -1,154 +1,141 @@
-name: SFA alpha.17 CI and manual ARM64 build
+name: SFA MirzaQUIC CI and ARM64 APK
 on:
   push:
     branches: [main]
     paths:
       - '.github/workflows/build.yml'
+      - 'ci/**'
       - 'modules/**'
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  build:
+  linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 90
     steps:
-      - name: Checkout unified client sources
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Get official sing-box alpha.17
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
         with:
           repository: SagerNet/sing-box
           ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
           path: sing-box
           persist-credentials: false
-      - name: Get official SFA alpha.17
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Build original baseline (unmodified source)
+        working-directory: sing-box
+        run: |
+          set -Eeuo pipefail
+          git tag -f v1.15.0-alpha.17
+          mkdir -p ../dist
+          CGO_ENABLED=0 go build -trimpath -tags "$(cat release/DEFAULT_BUILD_TAGS),with_purego" -ldflags "$(cat release/LDFLAGS)" -o ../dist/sing-box-baseline ./cmd/sing-box
+      - name: Build pinned native dependencies on Linux
+        run: bash ci/native-build.sh linux
+      - name: Apply tested native TUIC overlay
+        run: bash ci/overlay.sh
+      - name: Go tests and Linux executable
+        working-directory: sing-box
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          set -Eeuo pipefail
+          tags="$(cat release/DEFAULT_BUILD_TAGS),with_purego,with_ngtcp2"
+          go test -count=1 -tags "$tags" -ldflags "$(cat release/LDFLAGS)" ./protocol/tuic ./protocol/hysteria ./protocol/hysteria2 ./include
+          go build -trimpath -tags "$tags" -ldflags "$(cat release/LDFLAGS)" -o ../dist/sing-box-mirza ./cmd/sing-box
+          ../dist/sing-box-mirza version
+      - name: Real TUIC integration — stock server, SOCKS and TUN
+        run: |
+          trap 'if [ -d ci-results ]; then sudo chown -R "$(id -u):$(id -g)" ci-results; fi' EXIT
+          if [ ! -c /dev/net/tun ]; then
+            sudo modprobe tun || true
+            if [ ! -c /dev/net/tun ]; then sudo mkdir -p /dev/net; sudo mknod /dev/net/tun c 10 200; fi
+          fi
+          sudo bash ci/integration.sh
+      - name: Upload integration report and Linux client
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mirzaquic-linux-ci
+          path: |
+            dist/sing-box-mirza
+            ci-results/*.log
+          if-no-files-found: warn
+          retention-days: 7
+  android:
+    needs: linux
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          path: sing-box
+          persist-credentials: false
+      - uses: actions/checkout@v4
         with:
           repository: SagerNet/sing-box-for-android
           ref: c9ca21f80d058662ad023b7c4d5997cc621d8a5d
           path: sing-box-for-android
           submodules: recursive
           persist-credentials: false
-      - name: Setup Java 17
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: '17'
-      - name: Setup Go (official alpha.17 build version)
-        uses: actions/setup-go@v5
+      - uses: actions/setup-go@v5
         with:
           go-version: '1.27.4'
           cache: false
-      - name: Setup Android SDK
-        if: github.event_name == 'workflow_dispatch'
-        uses: android-actions/setup-android@v4
-      - name: Install Android SDK and NDK
-        if: github.event_name == 'workflow_dispatch'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v4
+      - name: SDK and NDK (same official client baseline)
         run: |
           sdkmanager 'platforms;android-37.1' 'ndk;28.0.13004108'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
-      - name: Link local TUN and QUIC modules
-        working-directory: sing-box
-        run: |
-          set -euo pipefail
-          git tag -f v1.15.0-alpha.17
-          go mod edit "-replace=github.com/sagernet/sing-tun=$(realpath ../modules/sing-tun)"
-          go mod edit "-replace=github.com/sagernet/sing-quic=$(realpath ../modules/sing-quic)"
-          go mod edit "-replace=github.com/sagernet/quic-go=$(realpath ../modules/quic-go)"
-          go mod tidy
-          go list -m -json github.com/sagernet/sing-tun github.com/sagernet/sing-quic
-          test "$(go list -m -f '{{.Replace.Dir}}' github.com/sagernet/sing-tun)" = "$(realpath ../modules/sing-tun)"
-          test "$(go list -m -f '{{.Replace.Dir}}' github.com/sagernet/sing-quic)" = "$(realpath ../modules/sing-quic)"
-          test "$(go list -m -f '{{.Replace.Dir}}' github.com/sagernet/quic-go)" = "$(realpath ../modules/quic-go)"
-          git diff --check
-      - name: Check tested TUN and QUIC in the final dependency graph
-        working-directory: sing-box
-        run: |
-          go test -count=1 -run '^(TestGoUDPHeaderPaths|TestGoUDPChecksumTemplate|TestSharedPacketContext|TestSharedNATContext)$' github.com/sagernet/sing-tun
-          go test -ldflags='-checklinkname=0' -tags with_quic ./protocol/hysteria ./protocol/hysteria2 ./protocol/tuic ./include
-      - name: Test shared Datagram batch receive
-        working-directory: sing-box
-        run: |
-          go test -race -count=1 -ldflags='-checklinkname=0' -run '^TestDatagram(Batch|TXBatch)' github.com/sagernet/quic-go
-          go test -race -count=1 -ldflags='-checklinkname=0' -run '^TestUDPBatch' github.com/sagernet/sing-quic/internal/udpcommon github.com/sagernet/sing-quic/hysteria github.com/sagernet/sing-quic/hysteria2 github.com/sagernet/sing-quic/tuic
-          go test -race -count=1 -run '^TestLoopBatch' github.com/sagernet/sing-quic/internal/udprecv
-          go test -count=1 -ldflags='-checklinkname=0' github.com/sagernet/sing-quic/hysteria github.com/sagernet/sing-quic/hysteria2 github.com/sagernet/sing-quic/tuic
-          go test -ldflags='-checklinkname=0' -run '^$' -bench '^BenchmarkDatagram(Batch(Dequeue|Ingress)|TXBatchPack)$' -benchmem github.com/sagernet/quic-go
-      - name: Install official gomobile tools
-        if: github.event_name == 'workflow_dispatch'
+      - name: Apply tested TUIC overlay
+        run: bash ci/overlay.sh
+      - name: Install official gomobile tools before setting cross-link flags
         working-directory: sing-box
         run: |
           make lib_install
           export PATH="$(go env GOPATH)/bin:$PATH"
           gomobile init
           echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-      - name: Prepare Android library folder
-        if: github.event_name == 'workflow_dispatch'
-        run: mkdir -p sing-box-for-android/app/libs
-      - name: Build modern ARM64 library only
-        if: github.event_name == 'workflow_dispatch'
-        working-directory: sing-box
+      - name: Build pinned native dependencies for Android ARM64
+        run: bash ci/native-build.sh android
+      - name: Build Android ARM64 libbox with ngtcp2
         run: |
-          python3 - <<'PYBUILD'
-          from pathlib import Path
-          p = Path('cmd/internal/build_libbox/main.go')
-          s = p.read_text()
-          marker = '\n\t// Build legacy variant (SDK 21, no naive outbound)'
-          assert s.count(marker) == 1
-          start = s.index(marker)
-          end = s.index('\n}\n\nfunc buildApple()', start)
-          p.write_text(s[:start] + s[end:])
-          PYBUILD
-          go run ./cmd/internal/build_libbox -target android -platform android/arm64
-      - name: Verify native libraries
-        if: github.event_name == 'workflow_dispatch'
+          set -Eeuo pipefail
+          python3 ci/android-builder.py
+          mkdir -p sing-box-for-android/app/libs
+          cd sing-box
+          # Host launcher is pure Go. gomobile enables cgo for its Android target.
+          CGO_ENABLED=0 go run ./cmd/internal/build_libbox -target android -platform android/arm64
+      - name: Validate AAR
         run: |
-          set -euo pipefail
-          for file in libbox.aar; do
-            archive="sing-box-for-android/app/libs/$file"
-            test -s "$archive"
-            unzip -tq "$archive"
-            unzip -Z1 "$archive" | grep -Fx classes.jar
-            unzip -Z1 "$archive" | grep 'jni/arm64-v8a/'
-          done
-      - name: Set separate test application ID
-        if: github.event_name == 'workflow_dispatch'
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          root = Path('sing-box-for-android')
-          p = root / 'app/build.gradle.kts'
-          s = p.read_text()
-          old = 'applicationId = "io.nekohasekai.sfa"'
-          assert s.count(old) == 1, 'Unexpected applicationId'
-          s = s.replace(old, 'applicationId = "io.nekohasekai.sfa.quicv2.release"', 1)
-          old_abi = 'include("armeabi-v7a", "arm64-v8a", "x86", "x86_64")'
-          assert s.count(old_abi) == 1
-          s = s.replace(old_abi, 'include("arm64-v8a")', 1)
-          assert s.count('isUniversalApk = true') == 1
-          s = s.replace('isUniversalApk = true', 'isUniversalApk = false', 1)
-          assert 'isMinifyEnabled = true' in s
-          assert 'useLegacyPackaging = true' in s
-          p.write_text(s)
-          p = root / 'version.properties'
-          s = p.read_text()
-          old = 'VERSION_NAME=1.15.0-alpha.17'
-          assert s.count(old) == 1, 'Unexpected Android version'
-          p.write_text(s.replace(old, old + '-unified-batch-rx1', 1))
-          PY
+          set -Eeuo pipefail
+          a=sing-box-for-android/app/libs/libbox.aar
+          test -s "$a"
+          unzip -tq "$a"
+          unzip -Z1 "$a" | grep -Fx classes.jar
+          unzip -Z1 "$a" | grep 'jni/arm64-v8a/libbox.so'
+      - name: Preserve installed test application ID
+        run: python3 ci/android-app.py
       - name: Build signed ARM64 Release APK
-        if: github.event_name == 'workflow_dispatch'
         working-directory: sing-box-for-android
         env:
           SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
           SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           test -n "$SFA_KEYSTORE" && test -n "$SFA_PASSWORD"
           umask 077
           trap 'rm -f app/release.keystore local.properties' EXIT
@@ -156,46 +143,18 @@ jobs:
           printf 'KEYSTORE_PASS=%s\nALIAS_NAME=sfa-quic\nALIAS_PASS=%s\n' "$SFA_PASSWORD" "$SFA_PASSWORD" > local.properties
           chmod +x gradlew
           ./gradlew :app:assembleOtherRelease --no-daemon
-      - name: Verify signed APK and report size
-        if: github.event_name == 'workflow_dispatch'
+      - name: Verify APK signature and ABI
         run: |
-          set -euo pipefail
-          python3 - <<'PYVERIFY'
-          from pathlib import Path
-          from zipfile import ZipFile
-          import shutil
-          apks = list(Path('sing-box-for-android/app/build/outputs/apk/other/release').glob('*.apk'))
-          assert len(apks) == 1, apks
-          apk = apks[0]
-          with ZipFile(apk) as z:
-              assert z.testzip() is None
-              names = z.namelist()
-              assert 'AndroidManifest.xml' in names
-              abis = {n.split('/')[1] for n in names if n.startswith('lib/') and n.endswith('.so')}
-              assert abis == {'arm64-v8a'}, abis
-              assert 'lib/arm64-v8a/libbox.so' in names
-              for n in sorted(names):
-                  if n.endswith('.so') or n.endswith('.dex'):
-                      i = z.getinfo(n)
-                      print(n, 'compressed', i.compress_size, 'uncompressed', i.file_size)
-          Path('dist').mkdir(exist_ok=True)
-          dst = Path('dist/SFA-1.15.0-alpha.17-unified-batch-rx1-arm64-v8a.apk')
-          shutil.copy2(apk, dst)
-          print('APK bytes:', dst.stat().st_size)
-          print('Official alpha.17 ARM64 bytes: 36514063')
-          size = dst.stat().st_size
-          print(f'APK size: {size/1_000_000:.2f} MB ({size/1048576:.2f} MiB)')
-          assert size <= 40_000_000, f'APK too large: {size} bytes; inspect native libraries before release'
-          PYVERIFY
+          set -Eeuo pipefail
+          python3 ci/apk-verify.py
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           test -n "$signer"
           "$signer" verify --verbose --print-certs dist/*.apk
           sha256sum dist/*.apk
-      - name: Upload single ARM64 APK
-        if: github.event_name == 'workflow_dispatch'
+      - name: Upload ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: SFA-1.15-alpha17-unified-batch-rx1-arm64-release
+          name: SFA-MirzaQUIC-alpha17-arm64-release
           path: dist/*.apk
           if-no-files-found: error
           compression-level: 0
