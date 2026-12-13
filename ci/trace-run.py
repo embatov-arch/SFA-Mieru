@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import array,csv,gzip,json,mmap,os,pathlib,signal,subprocess as sp,time
-ROOT=pathlib.Path(__file__).resolve().parent.parent; RING=os.environ.get('MQ_TX_RING','0')=='1'; MODE='ring' if RING else 'sync'; OUT=ROOT/'trace-results'/MODE;OUT.mkdir(parents=True,exist_ok=True)
+ROOT=pathlib.Path(__file__).resolve().parent.parent; RING=True; UNIFIED=os.environ.get('MQ_UNIFIED_GRANT','0')=='1'; MODE='unified' if UNIFIED else 'ring'; OUT=ROOT/'trace-results'/MODE;OUT.mkdir(parents=True,exist_ok=True)
 BIN=ROOT/'dist/sing-box-trace'; TRAFFIC=ROOT/'dist/mqtrace-traffic'
 CAP=4800000; PAYLOAD=1100; SECONDS=3
 STAGES=['AppOffer','AppSend','TunRead','TunDemux','NatIn','NatQueued','NatOut','CopyRead','CopyWrite','TuicIn','TuicEncoded','QuicIn','QuicQueued','QuicPacked','QuicSent','QuicDecoded','QuicRxQueued','QuicRxOut','TuicDecoded','TuicQueued','TuicOut','NatReturn','TunWriteIn','TunWriteOK','AppRecv']
@@ -15,7 +15,7 @@ children=[]; namespaces=[]
 def cmd(*args,ns=None,check=True):return sp.run((['ip','netns','exec',ns] if ns else [])+list(map(str,args)),check=check,text=True,stdout=sp.PIPE,stderr=sp.PIPE)
 def ip(ns,*args):return cmd('ip','-n',ns,*args)
 def launch(ns,args,d,role,epoch,extra=None):
-    env={**os.environ,'MQ_TRACE_FILE':str(OUT/f'{d}-{role}.bin'),'MQ_TRACE_EPOCH':str(epoch),'MQ_DIRECT_PATH':'1','MQ_TX_RING':'1' if RING else '0',**(extra or {})}
+    env={**os.environ,'MQ_TRACE_FILE':str(OUT/f'{d}-{role}.bin'),'MQ_TRACE_EPOCH':str(epoch),'MQ_DIRECT_PATH':'1','MQ_TX_RING':'1','MQ_UNIFIED_GRANT':'1' if UNIFIED else '0',**(extra or {})}
     with open(OUT/f'{d}-{role}.log','w') as f:p=sp.Popen(['ip','netns','exec',ns]+list(map(str,args)),stdout=f,stderr=sp.STDOUT,env=env)
     children.append(p);return p
 def stop(p):
@@ -129,6 +129,9 @@ def main():
                 sender='client' if d=='up' else 'server'
                 lines=[line for line in (OUT/f'{d}-{sender}.log').read_text().splitlines() if line.startswith('MQTXRING ')]
                 if not lines:raise RuntimeError('required TX ring was not used: '+sender)
+                if UNIFIED:
+                    if not any('adaptive=true' in line and int(line.split('grant_updates=')[1].split()[0])>0 for line in lines):raise RuntimeError('native grant not published')
+                    if d=='down' and 'MQGRANT_READ attached=1' not in (OUT/f'{d}-server.log').read_text():raise RuntimeError('server reader did not use native grant')
                 for line in lines:print('MQTXRING_RESULT mode='+MODE+' direction='+d+' '+line,flush=True)
             print('MQDIRECT_COMPLETE mode='+MODE+' direction='+d,flush=True)
         except Exception as e:failed.append(str(e));print('TRACE ERROR '+str(e),flush=True)

@@ -1,4 +1,4 @@
-name: MirzaQUIC native single TX ring A/B
+name: MirzaQUIC unified admission grant A/B
 on:
   push:
     branches: [mirzaquic-direct-path-a452937]
@@ -26,17 +26,17 @@ jobs:
           cache: false
       - name: Build once with per-packet observations
         run: bash ci/trace-build.sh
-      - name: Same-runner native UDP A/B, one flow each direction per mode
+      - name: Same-runner fixed admission versus native grant, one flow each direction per mode
         run: |
-          sudo env MQ_TX_RING=0 python3 ci/trace-run.py
-          sudo env MQ_TX_RING=1 python3 ci/trace-run.py
+          sudo env MQ_UNIFIED_GRANT=0 python3 ci/trace-run.py
+          sudo env MQ_UNIFIED_GRANT=1 python3 ci/trace-run.py
           python3 - <<'PYAB'
           import json,pathlib
           root=pathlib.Path('trace-results')
           for d in ('up','down'):
-              a=json.loads((root/'sync'/f'{d}-summary.json').read_text());b=json.loads((root/'ring'/f'{d}-summary.json').read_text())
+              a=json.loads((root/'ring'/f'{d}-summary.json').read_text());b=json.loads((root/'unified'/f'{d}-summary.json').read_text())
               x=a[-1]['rate_mbps_window'];y=b[-1]['rate_mbps_window']
-              print('MQAB '+json.dumps(dict(direction=d,sync_mbps=x,ring_mbps=y,delta_percent=round(100*(y/x-1),2),sync_offered=a[0]['rate_mbps_window'],ring_offered=b[0]['rate_mbps_window'])))
+              print('MQAB '+json.dumps(dict(direction=d,fixed_mbps=x,unified_mbps=y,delta_percent=round(100*(y/x-1),2),fixed_offered=a[0]['rate_mbps_window'],unified_offered=b[0]['rate_mbps_window'])))
           PYAB
       - name: Preserve diagnostic output
         if: always()
@@ -44,7 +44,7 @@ jobs:
           if [ -d trace-results ]; then
             sudo chown -R "$(id -u):$(id -g)" trace-results
             for f in trace-results/*/*.log; do [ ! -f "$f" ] || tail -n 25 "$f"; done
-            grep -hE "^MQPHASE |^MQDNS_WIRE |^MQSETUP |^MQDNS_COMPLETE=|^MQCOPYMODE |^MQBATCH |^MQDIRECT|^MIRZAQUIC_NATIVE|^MQTXRING" trace-results/*/*.log || true
+            grep -hE "^MQPHASE |^MQDNS_WIRE |^MQSETUP |^MQDNS_COMPLETE=|^MQCOPYMODE |^MQBATCH |^MQDIRECT|^MIRZAQUIC_NATIVE|^MQTXRING|^MQGRANT_READ" trace-results/*/*.log || true
           fi
       - uses: actions/upload-artifact@v4
         if: always()
