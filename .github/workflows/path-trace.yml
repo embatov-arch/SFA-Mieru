@@ -34,6 +34,7 @@ jobs:
           if [ -d trace-results ]; then
             sudo chown -R "$(id -u):$(id -g)" trace-results
             for f in trace-results/*.log; do [ ! -f "$f" ] || tail -n 25 "$f"; done
+            grep -hE "^MQPHASE |^MQDNS_WIRE |^MQSETUP |^MQDNS_COMPLETE=" trace-results/*.log || true
           fi
       - uses: actions/upload-artifact@v4
         if: always()

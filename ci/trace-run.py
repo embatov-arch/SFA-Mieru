@@ -77,7 +77,7 @@ def main():
     cert=OUT/'cert.pem';key=OUT/'key.pem';cmd('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-sha256','-nodes','-days','2','-subj','/CN=mirzaquic-test','-addext','subjectAltName=DNS:mirzaquic-test','-keyout',key,'-out',cert)
     u='11223344-5566-4788-99aa-bbccddeeff01';pw='mirza-local-test-only';tls={'enabled':True,'alpn':['h3'],'certificate_path':str(cert)}
     sc=config('server',{'log':{'level':'warn'},'inbounds':[{'type':'tuic','tag':'server','listen':SERVER,'listen_port':5443,'users':[{'name':'trace','uuid':u,'password':pw}],'congestion_control':'bbr','auth_timeout':'10s','zero_rtt_handshake':False,'tls':{**tls,'key_path':str(key)}}],'outbounds':[{'type':'direct','tag':'direct'}],'route':{'final':'direct'}})
-    cc=config('client',{'log':{'level':'info'},'inbounds':[{'type':'tun','tag':'tun','interface_name':'mqa0','address':['172.30.0.1/30'],'mtu':1500,'auto_route':False,'auto_redirect':False,'dns_mode':'disabled'}],'outbounds':[{'type':'tuic','tag':'out','server':SERVER,'server_port':5443,'uuid':u,'password':pw,'congestion_control':'bbr','udp_relay_mode':'native','tls':{**tls,'server_name':'mirzaquic-test'}}],'route':{'final':'out'}})
+    cc=config('client',{'log':{'level':'info'},'inbounds':[{'type':'tun','tag':'tun','interface_name':'mqa0','address':['172.30.0.1/30'],'mtu':1500,'auto_route':False,'auto_redirect':False,'dns_mode':'disabled'}],'outbounds':[{'type':'tuic','tag':'out','server':SERVER,'server_port':5443,'uuid':u,'password':pw,'congestion_control':'bbr','udp_relay_mode':'native','tls':{**tls,'server_name':'mirzaquic-test'}}],'dns':{'servers':[{'type':'udp','tag':'trace-dns','server':TARGET,'server_port':5353,'detour':'out'}],'final':'trace-dns'},'route':{'rules':[{'port':[53],'action':'hijack-dns'}],'final':'out'}})
     cmd(BIN,'check','-c',sc);cmd(BIN,'check','-c',cc)
     cpus=sorted(os.sched_getaffinity(0));assert len(cpus)>=2
     (OUT/'metadata.json').write_text(json.dumps(dict(stages=STAGES,capacity=CAP,payload_bytes=PAYLOAD,seconds=SECONDS,target_mbps=1000,client_cpus=cpus[:2],server_cpus=cpus,format='little-endian uint32 microseconds from shared epoch plus one; zero missing; stage-major per role, seq starts zero',note='Linux isolated endpoint; UDP only, IPv4, fixed unfragmented payload; timestamps are first observation; rates same source window and cohort; no instrumentation-free comparison; source shortfall visible; kernel link counters include headers and GSO; syscall success is not peer delivery'),indent=2))
@@ -96,6 +96,13 @@ def main():
             if app.wait(25)!=0 or endpoint.wait(25)!=0:raise RuntimeError('traffic failed; see app/endpoint logs')
             after=counters();(OUT/f'{d}-link-counters.json').write_text(json.dumps(dict(before=before,after=after),indent=2))
             if 'MIRZAQUIC_PUREGO_SESSION=OK' not in (OUT/f'{d}-client.log').read_text():raise RuntimeError('MirzaQUIC session not confirmed')
+            if d=='up':
+                dns_server=launch(C,['python3',ROOT/'ci/trace-dns.py','server'],d,'dns-server',epoch);ps.append(dns_server)
+                wait_for(dns_server,lambda:'READY_DNS' in (OUT/f'{d}-dns-server.log').read_text(),'DNS upstream')
+                dns_client=launch(A,['python3',ROOT/'ci/trace-dns.py','client'],d,'dns-app',epoch);ps.append(dns_client)
+                if dns_client.wait(20)!=0:raise RuntimeError('DNS phase failed; see DNS logs')
+                for role in ('dns-app','dns-server'):print((OUT/f'{d}-{role}.log').read_text(),end='',flush=True)
+
         finally:
             for p in reversed(ps):stop(p)
         for role in ('app','endpoint'):print((OUT/f'{d}-{role}.log').read_text(),end='',flush=True)

@@ -5,6 +5,8 @@ cd "$ROOT"
 mkdir -p dist
 bash ci/overlay-purego.sh
 python3 ci/trace-patch.py
+python3 ci/queue-fix.py
+python3 ci/trace-phases.py
 gcc -O2 -Wall -Wextra -Werror -o dist/mqtrace-traffic ci/trace-traffic.c
 cd sing-box
 CGO_ENABLED=0 go build -mod=mod -tags with_quic,with_gvisor,with_mirzaquic_purego,tfogo_checklinkname0 -o ../dist/sing-box-trace ./cmd/sing-box
