@@ -19,6 +19,7 @@ type Driver struct {
 	rx            [4]CryptoRX
 	tx            [4]uint64
 	read, write   [4]*wire.Keys
+	application   *wire.KeyPhases
 	peer          Parameters
 	done, started bool
 	failed        error
@@ -91,6 +92,9 @@ func (d *Driver) drain() error {
 			if !validLevel(ev.Level) || ev.Level == tls.QUICEncryptionLevelInitial {
 				return wire.ErrInvalid
 			}
+			if ev.Level == tls.QUICEncryptionLevelApplication && d.application != nil {
+				return wire.ErrInvalid
+			}
 			k, e := wire.NewKeys(wire.Suite(ev.Suite), ev.Data)
 			if e != nil {
 				return fmt.Errorf("TLS suite %#x: %w", ev.Suite, e)
@@ -99,6 +103,19 @@ func (d *Driver) drain() error {
 				d.read[int(ev.Level)] = k
 			} else {
 				d.write[int(ev.Level)] = k
+			}
+			if ev.Level == tls.QUICEncryptionLevelApplication {
+				i := int(ev.Level)
+				if d.read[i] != nil && d.write[i] != nil {
+					if d.application != nil {
+						return wire.ErrInvalid
+					}
+					d.application, e = wire.NewKeyPhases(d.read[i], d.write[i])
+					if e != nil {
+						return e
+					}
+					d.read[i], d.write[i] = nil, nil
+				}
 			}
 		case tls.QUICWriteData:
 			if !validLevel(ev.Level) {
@@ -159,14 +176,22 @@ func (d *Driver) ReadKeys(l tls.QUICEncryptionLevel) *wire.Keys {
 	if !validLevel(l) {
 		return nil
 	}
+	if l == tls.QUICEncryptionLevelApplication && d.application != nil {
+		return d.application.Read()
+	}
 	return d.read[int(l)]
 }
 func (d *Driver) WriteKeys(l tls.QUICEncryptionLevel) *wire.Keys {
 	if !validLevel(l) {
 		return nil
 	}
+	if l == tls.QUICEncryptionLevelApplication && d.application != nil {
+		return d.application.Write()
+	}
 	return d.write[int(l)]
 }
+
+func (d *Driver) ApplicationKeys() *wire.KeyPhases { return d.application }
 
 // PeerParameters is borrowed and must not be modified; only available after TLS completes.
 func (d *Driver) PeerParameters() Parameters {

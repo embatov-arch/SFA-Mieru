@@ -337,7 +337,11 @@ func (s *Sender) packet(sp recovery.Space, pn uint64, b []byte, frame wire.Frame
 		b = b[:len(b)+padding]
 		clear(b[len(b)-padding:])
 	}
-	b, err = k.Seal(b, off, pn)
+	if sp == recovery.Application && s.driver != nil && s.driver.ApplicationKeys() != nil {
+		b, err = s.driver.ApplicationKeys().Seal(b, off, pn)
+	} else {
+		b, err = k.Seal(b, off, pn)
+	}
 	if err != nil {
 		return d, err
 	}
@@ -375,7 +379,9 @@ func (s *Sender) Flush(now time.Duration) (SendResult, error) {
 		}
 		out, err := s.e.Send(now, []Datagram{d})
 		if out.Accepted == 1 {
-			a.Commit(tok)
+			if a.Commit(tok) && i == recovery.Application && s.driver != nil && s.driver.ApplicationKeys() != nil {
+				s.driver.ApplicationKeys().AckSent(uint64(a.Largest()))
+			}
 		}
 		return out, err
 	}
@@ -419,6 +425,9 @@ func (s *Sender) flushSource(now time.Duration, sp recovery.Space, kind uint8, i
 	plain := s.maxPlain(sp)
 	pos := start
 	for n < len(s.batch) {
+		if n > 0 && s.keys(sp).Remaining() == 0 {
+			break
+		}
 		off, data, err := t.tx.Unacked(pos, end)
 		if err != nil {
 			return SendResult{}, err
@@ -526,6 +535,11 @@ func (s *Sender) SendDatagrams(now time.Duration, data [][]byte, peerLimit uint6
 	var prepared uint64
 	blocked := NotBlocked
 	for i, b := range data[:n] {
+		if i > 0 && s.keys(recovery.Application).Remaining() == 0 {
+			n = i
+			blocked = BatchQuantum
+			break
+		}
 		size := 1 + wire.VarintLen(uint64(len(b))) + len(b)
 		if size > limit || uint64(size) > peerLimit {
 			return SendResult{}, wire.ErrInvalid

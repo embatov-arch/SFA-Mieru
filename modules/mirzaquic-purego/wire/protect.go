@@ -1,7 +1,7 @@
 package wire
 
 // Packet protection follows ngtcp2 crypto/shared.c and RFC 9001. Use Go's
-// standard cryptographic primitives; never implement AES or GCM in this module.
+// standard AES-GCM and x/crypto ChaCha20-Poly1305 primitives.
 import (
 	"crypto/aes"
 	"crypto/cipher"
@@ -9,7 +9,11 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
+	"errors"
 	"hash"
+
+	"golang.org/x/crypto/chacha20"
+	"golang.org/x/crypto/chacha20poly1305"
 )
 
 var initialSalt = [...]byte{0x38, 0x76, 0x2c, 0xf7, 0xf5, 0x59, 0x34, 0xb3, 0x4d, 0x17, 0x9a, 0xe6, 0xa4, 0xc8, 0x0c, 0xad, 0xcc, 0xbb, 0x7f, 0x0a}
@@ -38,50 +42,107 @@ func InitialSecrets(dcid []byte) (client, server []byte) {
 type Suite uint16
 
 const (
-	AES128GCM Suite = 0x1301
-	AES256GCM Suite = 0x1302
+	AES128GCM        Suite = 0x1301
+	AES256GCM        Suite = 0x1302
+	ChaCha20Poly1305 Suite = 0x1303
 )
 
+var ErrAuthentication = errors.New("quic packet authentication failed")
+var ErrKeyLimit = errors.New("quic AEAD limit reached")
+
+// Header protection is unchanged across 1-RTT key updates (RFC 9001 §6).
 type Keys struct {
-	aead  cipher.AEAD
-	hp    cipher.Block
-	iv    [12]byte
-	nonce [12]byte
-	mask  [16]byte
+	aead      cipher.AEAD
+	hp        cipher.Block
+	hpChaCha  [32]byte
+	suite     Suite
+	secret    [48]byte
+	iv, nonce [12]byte
+	mask      [16]byte
+	encrypted uint64
+}
+
+func suiteHash(suite Suite) (func() hash.Hash, int, error) {
+	switch suite {
+	case AES128GCM:
+		return sha256.New, 16, nil
+	case AES256GCM:
+		return sha512.New384, 32, nil
+	case ChaCha20Poly1305:
+		return sha256.New, 32, nil
+	default:
+		return nil, 0, ErrUnsupported
+	}
 }
 
 // Keys are owned by one connection event loop. They are NOT concurrency-safe.
-func NewKeys(suite Suite, secret []byte) (*Keys, error) {
-	var h func() hash.Hash
-	var n int
-	switch suite {
-	case AES128GCM:
-		h = sha256.New
-		n = 16
-	case AES256GCM:
-		h = sha512.New384
-		n = 32
-	default:
-		return nil, ErrUnsupported
+func NewKeys(suite Suite, secret []byte) (*Keys, error) { return deriveKeys(suite, secret, nil) }
+func deriveKeys(suite Suite, secret []byte, old *Keys) (*Keys, error) {
+	h, n, e := suiteHash(suite)
+	if e != nil {
+		return nil, e
 	}
 	if len(secret) != h().Size() {
 		return nil, ErrInvalid
 	}
-	a, e := aes.NewCipher(expandLabel(h, secret, "quic key", n))
+	key := expandLabel(h, secret, "quic key", n)
+	k := &Keys{suite: suite}
+	if suite == ChaCha20Poly1305 {
+		k.aead, e = chacha20poly1305.New(key)
+	} else {
+		var block cipher.Block
+		block, e = aes.NewCipher(key)
+		if e == nil {
+			k.aead, e = cipher.NewGCM(block)
+		}
+	}
 	if e != nil {
 		return nil, e
 	}
-	g, e := cipher.NewGCM(a)
-	if e != nil {
-		return nil, e
+	if old != nil {
+		k.hp, k.hpChaCha = old.hp, old.hpChaCha
+	} else {
+		hp := expandLabel(h, secret, "quic hp", n)
+		if suite == ChaCha20Poly1305 {
+			copy(k.hpChaCha[:], hp)
+		} else {
+			k.hp, e = aes.NewCipher(hp)
+			if e != nil {
+				return nil, e
+			}
+		}
 	}
-	hp, e := aes.NewCipher(expandLabel(h, secret, "quic hp", n))
-	if e != nil {
-		return nil, e
-	}
-	k := &Keys{aead: g, hp: hp}
+	copy(k.secret[:], secret)
 	copy(k.iv[:], expandLabel(h, secret, "quic iv", 12))
 	return k, nil
+}
+func (k *Keys) Next() (*Keys, error) {
+	h, _, e := suiteHash(k.suite)
+	if e != nil {
+		return nil, e
+	}
+	return deriveKeys(k.suite, expandLabel(h, k.secret[:h().Size()], "quic ku", h().Size()), k)
+}
+func (k *Keys) Suite() Suite { return k.suite }
+func (k *Keys) Remaining() uint64 {
+	if k.suite == ChaCha20Poly1305 {
+		return MaxVarint + 1 - k.encrypted
+	}
+	return (1 << 23) - k.encrypted
+}
+func (k *Keys) headerMask(sample []byte) {
+	if k.suite != ChaCha20Poly1305 {
+		k.hp.Encrypt(k.mask[:], sample)
+		return
+	}
+	// RFC 9001 §5.4.4: LE counter (4 bytes), 96-bit nonce (12 bytes).
+	c, e := chacha20.NewUnauthenticatedCipher(k.hpChaCha[:], sample[4:16])
+	if e != nil {
+		panic(e)
+	}
+	c.SetCounter(binary.LittleEndian.Uint32(sample[:4]))
+	clear(k.mask[:])
+	c.XORKeyStream(k.mask[:5], k.mask[:5])
 }
 func (k *Keys) makeNonce(pn uint64) {
 	k.nonce = k.iv
@@ -95,7 +156,7 @@ func maskBits(b byte) byte {
 }
 
 // Seal protects a complete unprotected packet in place, using caller-provided capacity.
-// Caller is responsible for unique PN per key and AEAD usage limits. No key updates yet.
+// Caller is responsible for unique transmitted PN per key. Each encryption counts toward the AEAD limit.
 func (k *Keys) Seal(packet []byte, pnOffset int, pn uint64) ([]byte, error) {
 	if pnOffset < 1 || pnOffset >= len(packet) || pn > MaxVarint {
 		return nil, ErrInvalid
@@ -115,9 +176,13 @@ func (k *Keys) Seal(packet []byte, pnOffset int, pn uint64) ([]byte, error) {
 	if trunc != pn&((uint64(1)<<uint(n*8))-1) {
 		return nil, ErrInvalid
 	}
+	if k.Remaining() == 0 {
+		return nil, ErrKeyLimit
+	}
+	k.encrypted++
 	k.makeNonce(pn)
 	packet = k.aead.Seal(packet[:head], k.nonce[:], packet[head:], packet[:head])
-	k.hp.Encrypt(k.mask[:], packet[pnOffset+4:pnOffset+20])
+	k.headerMask(packet[pnOffset+4 : pnOffset+20])
 	packet[0] ^= k.mask[0] & maskBits(packet[0])
 	for i := 0; i < n; i++ {
 		packet[pnOffset+i] ^= k.mask[i+1]
@@ -125,27 +190,38 @@ func (k *Keys) Seal(packet []byte, pnOffset int, pn uint64) ([]byte, error) {
 	return packet, nil
 }
 
-// Open removes protection in place. On authentication error the packet must be discarded.
-// The caller passes a single packet (bounded by Header.End), not a coalesced datagram.
-// The caller owns duplicate detection, key phase, reserved/fixed bit policy and key limits.
-func (k *Keys) Open(packet []byte, pnOffset int, largest int64) (plaintext []byte, pn uint64, err error) {
+// unprotectHeader runs exactly once; HP is shared by all generations.
+func (k *Keys) unprotectHeader(packet []byte, pnOffset int, largest int64) (head int, pn uint64, err error) {
 	if pnOffset < 1 || pnOffset > len(packet) || len(packet)-pnOffset < 20 {
-		return nil, 0, ErrTruncated
+		return 0, 0, ErrTruncated
 	}
-	k.hp.Encrypt(k.mask[:], packet[pnOffset+4:pnOffset+20])
+	k.headerMask(packet[pnOffset+4 : pnOffset+20])
 	packet[0] ^= k.mask[0] & maskBits(packet[0])
 	n := int(packet[0]&3) + 1
-	head := pnOffset + n
+	head = pnOffset + n
 	var trunc uint32
 	for i := 0; i < n; i++ {
 		packet[pnOffset+i] ^= k.mask[i+1]
 		trunc = trunc<<8 | uint32(packet[pnOffset+i])
 	}
 	pn, err = DecodePacketNumber(largest, trunc, n)
-	if err != nil {
-		return nil, 0, err
-	}
-	k.makeNonce(pn)
-	plaintext, err = k.aead.Open(packet[head:head], k.nonce[:], packet[head:], packet[:head])
 	return
+}
+func (k *Keys) openPayload(packet []byte, head int, pn uint64) ([]byte, error) {
+	k.makeNonce(pn)
+	p, e := k.aead.Open(packet[head:head], k.nonce[:], packet[head:], packet[:head])
+	if e != nil {
+		return nil, ErrAuthentication
+	}
+	return p, nil
+}
+
+// Open removes protection in place. On authentication error discard the packet.
+func (k *Keys) Open(packet []byte, pnOffset int, largest int64) ([]byte, uint64, error) {
+	head, pn, e := k.unprotectHeader(packet, pnOffset, largest)
+	if e != nil {
+		return nil, 0, e
+	}
+	p, e := k.openPayload(packet, head, pn)
+	return p, pn, e
 }

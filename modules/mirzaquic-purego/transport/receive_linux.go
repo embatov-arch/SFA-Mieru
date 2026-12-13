@@ -26,6 +26,7 @@ type Receiver struct {
 	maxDatagram     uint64
 	driver          *handshake.Driver
 	failed          error
+	authFailures    uint64
 	// Optional handshake-only CID/path observation, before frame effects.
 	onAuthenticated func(recovery.Space, wire.Header) (accept, validated bool)
 }
@@ -107,6 +108,13 @@ func level(sp recovery.Space) tls.QUICEncryptionLevel {
 		return tls.QUICEncryptionLevelApplication
 	}
 }
+func (r *Receiver) keyRetention() time.Duration {
+	p := r.engine.rec.RTT.PTO(r.engine.rec.MaxAckDelay)
+	if p > recovery.NoTime/3 {
+		return recovery.NoTime
+	}
+	return 3 * p
+}
 func (r *Receiver) readKeys(sp recovery.Space) *wire.Keys {
 	if r.driver != nil && sp != recovery.Initial {
 		return r.driver.ReadKeys(level(sp))
@@ -148,7 +156,7 @@ func ackDelay(v uint64, exp uint8) time.Duration {
 // Datagram parses coalesced packets in place. Unauthenticated/corrupt, unknown
 // key, wrong CID and duplicate packets are dropped. Authenticated malformed
 // packets latch a fatal error for the connection owner to close. No automatic
-// path validation, key update, Retry, 0-RTT or version negotiation yet.
+// path validation, Retry, 0-RTT or version negotiation yet.
 func (r *Receiver) Datagram(data []byte, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler) (int, error) {
 	if r.failed != nil {
 		return 0, r.failed
@@ -190,14 +198,47 @@ func (r *Receiver) Datagram(data []byte, now time.Duration, confirmed, validated
 		if k == nil {
 			continue
 		}
-		plain, pn, e := k.Open(b, h.PNOffset, a.Largest())
+		var plain []byte
+		var pn, gen uint64
+		var phases *wire.KeyPhases
+		if sp == recovery.Application && r.driver != nil {
+			phases = r.driver.ApplicationKeys()
+		}
+		if phases != nil {
+			next, ok := r.engine.NextNumber(recovery.Application)
+			if !ok {
+				continue
+			}
+			plain, pn, gen, e = phases.Open(b, h.PNOffset, a.Largest(), now, r.keyRetention(), next)
+		} else {
+			plain, pn, e = k.Open(b, h.PNOffset, a.Largest())
+		}
 		if e != nil {
+			if errors.Is(e, wire.ErrAuthenticatedHeader) {
+				r.failed = ErrProtocol
+				return count, r.failed
+			}
+			if errors.Is(e, wire.ErrKeyUpdate) {
+				r.failed = e
+				return count, e
+			}
+			if errors.Is(e, wire.ErrAuthentication) {
+				r.authFailures++
+				limit := uint64(1 << 52)
+				if k.Suite() == wire.ChaCha20Poly1305 || r.driver != nil && r.driver.ApplicationKeys() != nil && r.driver.ApplicationKeys().Read().Suite() == wire.ChaCha20Poly1305 {
+					limit = 1 << 36
+				}
+				if r.authFailures >= limit {
+					r.failed = wire.ErrKeyLimit
+					return count, r.failed
+				}
+			}
 			continue
 		}
 		if a.Seen(pn) {
 			continue
 		}
-		if (sp == recovery.Application && b[0]&0x1c != 0) || (sp != recovery.Application && b[0]&0x0c != 0) || len(plain) == 0 {
+		if (sp == recovery.Application && (b[0]&0x18 != 0 || phases == nil && b[0]&4 != 0)) || (sp != recovery.Application && b[0]&0x0c != 0) || len(plain) == 0 {
 			r.failed = ErrProtocol
 			return count, r.failed
 		}
@@ -222,6 +263,9 @@ func (r *Receiver) Datagram(data []byte, now time.Duration, confirmed, validated
 			switch {
 			case f.Type == wire.FrameAck || f.Type == wire.FrameAckECN:
 				_, e = r.engine.Ack(sp, f.Ack, now, ackDelay(f.Ack.Delay, r.peerExponent), confirmed, validated, notify)
+				if e == nil && phases != nil {
+					e = phases.AckReceived(f.Ack.Largest, gen, now, r.keyRetention())
+				}
 			case f.Type == wire.FrameCrypto && r.driver != nil:
 				e = r.driver.Receive(level(sp), f.Offset, f.Data)
 			default:

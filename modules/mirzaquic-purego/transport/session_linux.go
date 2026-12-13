@@ -458,6 +458,9 @@ func (q *Session) check(now time.Duration) error {
 	if now < q.lastActivity || now == recovery.NoTime {
 		return wire.ErrInvalid
 	}
+	if q.s.driver != nil && q.s.driver.ApplicationKeys() != nil {
+		q.s.driver.ApplicationKeys().Expire(now)
+	}
 	if now >= q.idleDeadline() {
 		q.Close(ErrIdle)
 		return ErrIdle
@@ -478,8 +481,42 @@ func (q *Session) Receive(now time.Duration) (int, error) {
 	}
 	return n, e
 }
+
+// UpdateKeys is an owner-only operation; the next packet will carry the new phase.
+func (q *Session) UpdateKeys(now time.Duration) error {
+	if e := q.check(now); e != nil {
+		return e
+	}
+	p := q.s.driver.ApplicationKeys()
+	if p == nil {
+		return wire.ErrKeyUpdatePending
+	}
+	next, ok := q.s.e.NextNumber(recovery.Application)
+	if !ok {
+		return wire.ErrKeyUpdatePending
+	}
+	return p.Initiate(true, next, now)
+}
+
+// Reserve a whole packetization batch before attempting a local update. If an
+// ACK is still outstanding, use the remaining allowance, not a premature
+// disconnect. Seal enforces the actual hard AEAD limit even for unsent packets.
+func (q *Session) ensureKeys(now time.Duration) error {
+	p := q.s.driver.ApplicationKeys()
+	if p == nil || p.Write().Remaining() > netbatch.BatchSize {
+		return nil
+	}
+	e := q.UpdateKeys(now)
+	if errors.Is(e, wire.ErrKeyUpdatePending) {
+		return nil
+	}
+	return e
+}
 func (q *Session) Flush(now time.Duration) (SendResult, error) {
 	if e := q.check(now); e != nil {
+		return SendResult{}, e
+	}
+	if e := q.ensureKeys(now); e != nil {
 		return SendResult{}, e
 	}
 	var out SendResult
@@ -491,6 +528,9 @@ func (q *Session) Flush(now time.Duration) (SendResult, error) {
 		} else if tm.Kind == recovery.PTOTimer {
 			out, e = q.s.Probe(now, true)
 			q.observeSend()
+			if errors.Is(e, wire.ErrKeyLimit) {
+				q.Close(e)
+			}
 			return out, e
 		}
 	}
@@ -498,14 +538,23 @@ func (q *Session) Flush(now time.Duration) (SendResult, error) {
 		out, e = q.s.Flush(now)
 	}
 	q.observeSend()
+	if errors.Is(e, wire.ErrKeyLimit) {
+		q.Close(e)
+	}
 	return out, e
 }
 func (q *Session) SendDatagrams(now time.Duration, b [][]byte) (SendResult, error) {
 	if e := q.check(now); e != nil {
 		return SendResult{}, e
 	}
+	if e := q.ensureKeys(now); e != nil {
+		return SendResult{}, e
+	}
 	out, e := q.s.SendDatagrams(now, b, q.datagramLimit)
 	q.observeSend()
+	if errors.Is(e, wire.ErrKeyLimit) {
+		q.Close(e)
+	}
 	return out, e
 }
 
@@ -517,6 +566,9 @@ func (q *Session) Deadline(now time.Duration, blocked Blocked) time.Duration {
 		return recovery.NoTime
 	}
 	at := q.idleDeadline()
+	if q.s.driver != nil && q.s.driver.ApplicationKeys() != nil {
+		at = min(at, q.s.driver.ApplicationKeys().Deadline())
+	}
 	if blocked == SocketBackpressure {
 		return at
 	}
