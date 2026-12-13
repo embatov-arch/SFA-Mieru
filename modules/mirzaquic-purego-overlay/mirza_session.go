@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"os"
 	"path/filepath"
@@ -173,7 +174,7 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 	budget := uint64(max(int64(1<<20), c.udpBudget))
 	window := min(budget, uint64(16<<20))
 	perStream := min(window, uint64(2<<20))
-	cfg := transport.EstablishSettings{TLS: tc, Congestion: congestion.Settings{Algorithm: c.cc, Payload: 1452, RTT: 100 * time.Millisecond}, InitialRTT: 100 * time.Millisecond, Timeout: 15 * time.Second, MTU: 1452, AckRanges: 128, CryptoWindow: 65536, CryptoBudget: stream.NewBudget(1 << 20), TXBudget: stream.NewBudget(budget), RXBudget: stream.NewBudget(budget), GSO: true, GRO: true, Callbacks: transport.SessionCallbacks{PullStreams: true, Datagram: s.input}}
+	cfg := transport.EstablishSettings{TLS: tc, Congestion: congestion.Settings{Algorithm: c.cc, Payload: 1452, RTT: 100 * time.Millisecond, Random: rand.Uint32N}, InitialRTT: 100 * time.Millisecond, Timeout: 15 * time.Second, MTU: 1452, AckRanges: 128, CryptoWindow: 65536, CryptoBudget: stream.NewBudget(1 << 20), TXBudget: stream.NewBudget(budget), RXBudget: stream.NewBudget(budget), GSO: true, GRO: true, Callbacks: transport.SessionCallbacks{PullStreams: true, Datagram: s.input}}
 	for _, kv := range [][2]uint64{{handshake.InitialMaxData, window}, {handshake.InitialMaxStreamDataBidiLocal, perStream}, {handshake.InitialMaxStreamDataBidiRemote, perStream}, {handshake.InitialMaxStreamDataUni, 65536}, {handshake.InitialMaxStreamsBidi, 256}, {handshake.InitialMaxStreamsUni, 256}, {handshake.MaxUDPPayloadSize, 1452}, {handshake.MaxDatagramFrameSize, 65535}, {handshake.MaxAckDelay, 25}, {handshake.MaxIdleTimeout, 60000}} {
 		v, e := handshake.UintParameter(kv[0], kv[1])
 		if e != nil {
