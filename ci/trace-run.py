@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 import array,csv,gzip,json,mmap,os,pathlib,signal,subprocess as sp,time
-ROOT=pathlib.Path(__file__).resolve().parent.parent; RING=True; UNIFIED=True; ALL_GRANTS=os.environ.get('MQ_ALL_GRANTS','0')=='1'; MODE='controlled' if ALL_GRANTS else 'unified'; OUT=ROOT/'trace-results'/MODE;OUT.mkdir(parents=True,exist_ok=True)
+ROOT=pathlib.Path(__file__).resolve().parent.parent; RING=True; UNIFIED=True; ALL_GRANTS=os.environ.get('MQ_ALL_GRANTS','0')=='1'; MODE='controlled' if ALL_GRANTS else 'unified'; TARGET_MBPS=int(os.environ.get('MQ_TARGET_MBPS','0')); OVERLAP=os.environ.get('MQ_GRANT_OVERLAP','0')=='1'; LABEL=MODE if not TARGET_MBPS else f'{MODE}-{TARGET_MBPS}-{int(OVERLAP)}'; OUT=ROOT/'trace-results'/LABEL;OUT.mkdir(parents=True,exist_ok=True)
 BIN=ROOT/'dist/sing-box-trace'; TRAFFIC=ROOT/'dist/mqtrace-traffic'
 CAP=4800000; PAYLOAD=1100; SECONDS=3
 STAGES=['AppOffer','AppSend','TunRead','TunDemux','NatIn','NatQueued','NatOut','CopyRead','CopyWrite','TuicIn','TuicEncoded','QuicIn','QuicQueued','QuicPacked','QuicSent','QuicDecoded','QuicRxQueued','QuicRxOut','TuicDecoded','TuicQueued','TuicOut','NatReturn','TunWriteIn','TunWriteOK','AppRecv']
@@ -90,7 +90,7 @@ def main():
     cc=config('client',{'log':{'level':'info'},'inbounds':[{'type':'tun','tag':'tun','interface_name':'mqa0','address':['172.30.0.1/30'],'mtu':1500,'auto_route':False,'auto_redirect':False,'dns_mode':'disabled'}],'outbounds':[{'type':'tuic','tag':'out','server':SERVER,'server_port':5443,'uuid':u,'password':pw,'congestion_control':'bbr','udp_relay_mode':'native','tls':{**tls,'server_name':'mirzaquic-test'}}],'dns':{'servers':[{'type':'udp','tag':'trace-dns','server':TARGET,'server_port':5353,'detour':'out'}],'final':'trace-dns'},'route':{'rules':[{'port':[53],'action':'hijack-dns'}],'final':'out'}})
     cmd(BIN,'check','-c',sc);cmd(BIN,'check','-c',cc)
     cpus=sorted(os.sched_getaffinity(0));assert len(cpus)>=2
-    (OUT/'metadata.json').write_text(json.dumps(dict(stages=STAGES,capacity=CAP,payload_bytes=PAYLOAD,max_source_seconds=SECONDS,target_mbps=None,unpaced=True,tx_mode=MODE,client_transport='MirzaQUIC',server_transport='MirzaQUIC',client_cpus=cpus[:2],server_cpus=cpus,format='little-endian uint32 microseconds from shared epoch plus one; zero missing; stage-major per role, seq starts zero',note='Linux isolated endpoint; UDP only, IPv4, fixed unfragmented payload; timestamps are first observation; rates use actual source window; cohort rate includes observed drain; NatAdmitted/TuicAdmitted are handoffs, not queue length; no instrumentation-free comparison; source shortfall visible; kernel link counters include headers and GSO; syscall success is not peer delivery'),indent=2))
+    (OUT/'metadata.json').write_text(json.dumps(dict(stages=STAGES,capacity=CAP,payload_bytes=PAYLOAD,max_source_seconds=SECONDS,target_mbps=TARGET_MBPS or None,unpaced=not TARGET_MBPS,tx_mode=MODE,grant_overlap=OVERLAP,client_transport='MirzaQUIC',server_transport='MirzaQUIC',client_cpus=cpus[:2],server_cpus=cpus,format='little-endian uint32 microseconds from shared epoch plus one; zero missing; stage-major per role, seq starts zero',note='Linux isolated endpoint; UDP only, IPv4, fixed unfragmented payload; timestamps are first observation; rates use actual source window; cohort rate includes observed drain; NatAdmitted/TuicAdmitted are handoffs, not queue length; no instrumentation-free comparison; source shortfall visible; kernel link counters include headers and GSO; syscall success is not peer delivery'),indent=2))
     failed=[]
     for d,plan in [('up',UP),('down',DOWN)]:
         epoch=time.time_ns();ps=[]
@@ -105,6 +105,7 @@ def main():
             app=launch(A,[TRAFFIC,'client',d,TARGET],d,'app',epoch);ps.append(app)
             if app.wait(25)!=0 or endpoint.wait(25)!=0:raise RuntimeError('traffic failed; see app/endpoint logs')
             after=counters();(OUT/f'{d}-link-counters.json').write_text(json.dumps(dict(before=before,after=after),indent=2))
+            (OUT/f'{d}-socket-counters.txt').write_text('\n'.join(f'{ns}:\n'+cmd('cat','/proc/net/snmp',ns=ns).stdout for ns in (A,B,C)))
             if 'MIRZAQUIC_PUREGO_SESSION=OK' not in (OUT/f'{d}-client.log').read_text():raise RuntimeError('MirzaQUIC client session not confirmed')
             server_log=(OUT/f'{d}-server.log').read_text()
             for marker in ('MIRZAQUIC_NATIVE_SERVER=OK','MIRZAQUIC_NATIVE_AUTH=OK'):

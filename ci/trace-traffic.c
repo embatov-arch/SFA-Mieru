@@ -29,15 +29,26 @@ static void sleepuntil(int64_t at){struct timespec t={.tv_sec=at/1000000000,.tv_
 static void sendflow(int fd){
  char payload[BATCH][PAYLOAD];struct iovec iov[BATCH];struct mmsghdr msg[BATCH];memset(msg,0,sizeof msg);
  for(int i=0;i<BATCH;i++){memset(payload[i],0x57,PAYLOAD);memcpy(payload[i],"MQTRACE1",8);iov[i]=(struct iovec){payload[i],PAYLOAD};msg[i].msg_hdr.msg_iov=&iov[i];msg[i].msg_hdr.msg_iovlen=1;}
+ const char *rate_env=getenv("MQ_TARGET_MBPS");
+ unsigned long long rate=rate_env?strtoull(rate_env,NULL,10):0;
+ if(rate>10000){fprintf(stderr,"invalid MQ_TARGET_MBPS\n");exit(2);}
  uint32_t offered=0,sent=0,source_drop=0,id=0;int64_t start=ns(CLOCK_MONOTONIC),end=start+DURATION_NS;
- while(id<CAPACITY&&ns(CLOCK_MONOTONIC)<end){
-   unsigned n=CAPACITY-id;if(n>BATCH)n=BATCH;
+ uint64_t target_packets=rate?rate*1000000ULL*(DURATION_NS/1000000000LL)/(PAYLOAD*8ULL):CAPACITY;
+ if(target_packets>CAPACITY){fprintf(stderr,"target exceeds trace capacity\n");exit(2);}
+ while(id<target_packets&&ns(CLOCK_MONOTONIC)<end){
+   unsigned n=(unsigned)(target_packets-id);if(n>BATCH)n=BATCH;
+   if(rate){
+     int64_t due=start+(int64_t)((uint64_t)id*PAYLOAD*8ULL*1000ULL/rate);
+     if(due>=end)break;
+     if(ns(CLOCK_MONOTONIC)<due)sleepuntil(due);
+     if(ns(CLOCK_MONOTONIC)>=end)break;
+   }
    for(unsigned i=0;i<n;i++){uint32_t x=id+i;memcpy(payload[i]+8,&x,4);mark(APP_OFFER,x);}offered+=n;
    int r;do{r=sendmmsg(fd,msg,n,MSG_DONTWAIT);}while(r<0&&errno==EINTR);
    if(r<0){if(errno!=EAGAIN&&errno!=ENOBUFS&&errno!=ENOMEM)fail("sendmmsg");r=0;}
    for(int i=0;i<r;i++){mark(APP_SEND,id+i);}sent+=(unsigned)r;source_drop+=n-(unsigned)r;id+=n;
  }
- printf("SOURCE unpaced=1 offered=%u accepted=%u source_drop=%u cap_hit=%u elapsed_ms=%.3f\n",offered,sent,source_drop,id==CAPACITY,(ns(CLOCK_MONOTONIC)-start)/1e6);fflush(stdout);
+ printf("SOURCE unpaced=%d target_mbps=%llu offered=%u accepted=%u source_drop=%u cap_hit=%u elapsed_ms=%.3f\n",rate==0,rate,offered,sent,source_drop,id==CAPACITY,(ns(CLOCK_MONOTONIC)-start)/1e6);fflush(stdout);
 }
 static void recvflow(int fd){char payload[BATCH][2048];struct iovec iov[BATCH];struct mmsghdr msg[BATCH];memset(msg,0,sizeof msg);for(int i=0;i<BATCH;i++){iov[i]=(struct iovec){payload[i],sizeof payload[i]};msg[i].msg_hdr.msg_iov=&iov[i];msg[i].msg_hdr.msg_iovlen=1;}
  int64_t until=ns(CLOCK_MONOTONIC)+6500000000LL;unsigned count=0;while(ns(CLOCK_MONOTONIC)<until){int r=recvmmsg(fd,msg,BATCH,MSG_DONTWAIT,NULL);if(r<0){if(errno==EINTR)continue;if(errno==EAGAIN){struct pollfd p={fd,POLLIN,0};poll(&p,1,20);continue;}fail("recvmmsg");}for(int i=0;i<r;i++)if(msg[i].msg_len==PAYLOAD&&!memcmp(payload[i],"MQTRACE1",8)){uint32_t id;memcpy(&id,payload[i]+8,4);mark(APP_RECV,id);count++;}}
