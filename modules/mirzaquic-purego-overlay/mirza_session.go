@@ -48,18 +48,20 @@ type mirzaOffer struct {
 	err    error
 }
 type mirzaSession struct {
-	owner     *mirzaClient
-	ctx       context.Context
-	cancel    context.CancelFunc
-	raw       net.Conn
-	conn      *mq.Client
-	closeOnce sync.Once
-	users     int // owner.mu
-	mu        sync.Mutex
-	packets   map[uint16]*mirzaPacketConn
-	nextID    uint16
-	udpMem    atomic.Int64
-	udpDrops  atomic.Uint64
+	owner        *mirzaClient
+	ctx          context.Context
+	cancel       context.CancelFunc
+	raw          net.Conn
+	conn         *mq.Client
+	closeOnce    sync.Once
+	users        int // owner.mu
+	mu           sync.Mutex
+	packets      map[uint16]*mirzaPacketConn
+	nextID       uint16
+	udpMem       atomic.Int64
+	udpDrops     atomic.Uint64
+	auditEnabled bool
+	audit        pathAuditCounters
 }
 
 func newMirzaClient(ctx context.Context, d N.Dialer, server M.Socksaddr, ca, host, alpn string, cc congestion.Algorithm, user [16]byte, password string, heartbeat time.Duration) *mirzaClient {
@@ -168,7 +170,7 @@ func (c *mirzaClient) openSession(ctx context.Context) (*mirzaSession, error) {
 			cancel()
 		}
 	}()
-	s := &mirzaSession{owner: c, ctx: sessionCtx, cancel: cancel, raw: raw, packets: make(map[uint16]*mirzaPacketConn)}
+	s := &mirzaSession{owner: c, ctx: sessionCtx, cancel: cancel, raw: raw, packets: make(map[uint16]*mirzaPacketConn), auditEnabled: os.Getenv("MQ_AUDIT") == "1"}
 	// Connection credit is bounded by the same retained RX budget, not by a
 	// separate unbounded adapter buffer. 1200-byte baseline, validated PMTU.
 	budget := uint64(max(int64(1<<20), c.udpBudget))
@@ -272,6 +274,9 @@ func (s *mirzaSession) close() {
 			p.closeLocal()
 		}
 		fmt.Fprintf(os.Stderr, "MIRZAQUIC_UDP_DEMUX_DROPS=%d\n", s.udpDrops.Load())
+		if s.auditEnabled {
+			s.reportPathAudit()
+		}
 	})
 }
 func (c *mirzaClient) release(s *mirzaSession) {
@@ -341,6 +346,10 @@ func (s *mirzaSession) receive() { <-s.conn.Done(); s.close() }
 func (s *mirzaSession) input(b []byte) {
 	if len(b) < 10 || b[0] != 5 || b[1] != 2 {
 		return
+	}
+	if s.auditEnabled {
+		s.audit.rxFragments.Add(1)
+		s.audit.rxFragmentBytes.Add(uint64(len(b)))
 	}
 	id := binary.BigEndian.Uint16(b[2:4])
 	s.mu.Lock()

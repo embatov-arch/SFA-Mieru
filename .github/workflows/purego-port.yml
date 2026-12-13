@@ -166,7 +166,7 @@ jobs:
           path: modules/mirzaquic-purego/interop/batch-diag-results/
   singbox-purego-integration:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 100
     env:
       CGO_ENABLED: '0'
     steps:
@@ -196,6 +196,37 @@ jobs:
           GOOS=android GOARCH=arm64 go build -mod=mod -tags with_quic,with_mirzaquic_purego,tfogo_checklinkname0 ./protocol/tuic
       - name: Actual sing-box TUIC TCP UDP SOCKS and TUN integration
         run: sudo env MQ_EXPECT_SESSION=MIRZAQUIC_PUREGO_SESSION=OK bash ci/integration.sh
+      - name: Install standalone traffic generator
+        run: sudo DEBIAN_FRONTEND=noninteractive apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3
+      - name: End-to-end path audit (same runner and server)
+        run: sudo python3 ci/path-audit.py
+      - name: Summarize profiles and boundary counters
+        if: always()
+        run: |
+          if [ -d path-audit ]; then
+            sudo chown -R "$(id -u):$(id -g)" path-audit
+            for f in path-audit/*.cpu.pprof path-audit/*.allocs.pprof; do
+              [ -f "$f" ] || continue
+              bin=dist/sing-box-baseline
+              case "$f" in path-audit/mirza-*) bin=dist/sing-box-mirza;; esac
+              go tool pprof -top -nodecount=50 "$bin" "$f" > "$f.top.txt" 2>&1 || true
+            done
+            grep -hE '^MQBOUNDARY|^MQNATIVE' path-audit/*.log || true
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mirzaquic-path-audit
+          path: |
+            path-audit/metadata.json
+            path-audit/samples.*
+            path-audit/failures.json
+            path-audit/*.iperf.json
+            path-audit/*.stderr
+            path-audit/*.log
+            path-audit/*.pprof
+            path-audit/*.top.txt
+          if-no-files-found: warn
       - name: Allow runner to read integration logs
         if: always()
         run: |

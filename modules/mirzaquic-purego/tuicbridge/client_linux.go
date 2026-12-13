@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"mirzaquic/purego/netbatch"
 	"mirzaquic/purego/transport"
 )
 
@@ -196,3 +197,15 @@ func (c *Client) Err() error {
 // Close joins the sole owner. Never invoke it from an owner callback.
 // It deliberately does not close or duplicate the caller-owned UDP socket.
 func (c *Client) Close() { _ = c.loop.Close(); <-c.done }
+
+// AuditStats is a snapshot only after the QUIC owner has stopped.
+// Never read owner-local native counters concurrently with packet processing.
+func (c *Client) AuditStats() (transport.LoopStats, netbatch.Counters, bool) {
+	select {
+	case <-c.done:
+		b, ok := c.loop.SharedBatchStats()
+		return c.loop.Stats(), b, ok
+	default:
+		return transport.LoopStats{}, netbatch.Counters{}, false
+	}
+}

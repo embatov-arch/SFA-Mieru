@@ -227,6 +227,13 @@ func (p *mirzaPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 		}
 	}
 	p.s.freeUDP(m.charge)
+	if p.s.auditEnabled {
+		a := &p.s.audit
+		a.rxCalls.Add(1)
+		a.rxPackets.Add(1)
+		a.rxSingles.Add(1)
+		a.rxBytes.Add(uint64(n))
+	}
 	if m.addr.IsDomain() {
 		return n, m.addr, nil
 	}
@@ -301,7 +308,17 @@ func (p *mirzaPacketConn) WriteTo(data []byte, addr net.Addr) (int, error) {
 	}
 	p.seq++
 	x.packets[0] = tuicbridge.Packet{Association: p.id, Sequence: p.seq, Address: address, Payload: data}
+	if p.s.auditEnabled {
+		a := &p.s.audit
+		a.txCalls.Add(1)
+		a.txPackets.Add(1)
+		a.txSingles.Add(1)
+		a.txBytes.Add(uint64(len(data)))
+	}
 	r, e := p.s.conn.WriteBatch(ctx, x.packets[:1])
+	if p.s.auditEnabled {
+		p.s.audit.txAccepted.Add(uint64(r.Completed))
+	}
 	if e != nil {
 		return 0, mirzaOperationError(ctx, e)
 	}
@@ -346,7 +363,23 @@ func (p *mirzaPacketConn) WritePacketBatch(buffers []*buf.Buffer, destinations [
 			p.seq++
 			x.packets[i] = tuicbridge.Packet{Association: p.id, Sequence: p.seq, Address: a, Payload: buffers[pos+i].Bytes()}
 		}
+		if p.s.auditEnabled {
+			a := &p.s.audit
+			var bytes uint64
+			for _, pkt := range x.packets[:n] {
+				bytes += uint64(len(pkt.Payload))
+			}
+			a.txCalls.Add(1)
+			a.txPackets.Add(uint64(n))
+			a.txBytes.Add(bytes)
+			if n == 1 {
+				a.txSingles.Add(1)
+			}
+		}
 		r, e := p.s.conn.WriteBatch(ctx, x.packets[:n])
+		if p.s.auditEnabled {
+			p.s.audit.txAccepted.Add(uint64(r.Completed))
+		}
 		clear(x.packets[:n])
 		if e != nil {
 			return mirzaOperationError(ctx, e)
@@ -402,6 +435,19 @@ func (r *mirzaReadBatch) WaitReadPackets() ([]*buf.Buffer, []M.Socksaddr, error)
 		m, e = p.pop(ctx, false)
 		if e != nil {
 			break
+		}
+	}
+	if p.s.auditEnabled {
+		a := &p.s.audit
+		var bytes uint64
+		for _, b := range buffers {
+			bytes += uint64(b.Len())
+		}
+		a.rxCalls.Add(1)
+		a.rxPackets.Add(uint64(len(buffers)))
+		a.rxBytes.Add(bytes)
+		if len(buffers) == 1 {
+			a.rxSingles.Add(1)
 		}
 	}
 	return buffers, addresses, nil
