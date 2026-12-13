@@ -292,40 +292,7 @@ func (h *establishing) receive(ctx context.Context, b *netbatch.Batch, now time.
 				return
 			}
 		}
-		if p.Peer != h.peer {
-			return
-		}
-		if h.server && !h.validated {
-			h.amp.receive(uint64(len(p.Data)))
-		}
-		if h.q != nil {
-			n, e := h.s.r.datagramECN(p.Data, p.ECN, now, true, true, h.s.Notify, h.q.Handle)
-			if n > 0 {
-				h.q.lastActivity = now
-				h.q.sentSinceReceive = false
-			}
-			fatal = e
-			return
-		}
-		n, e := h.s.r.datagramECN(p.Data, p.ECN, now, false, h.validated, h.s.Notify, h.handle)
-		if e != nil {
-			fatal = e
-			return
-		}
-		if n > 0 {
-			h.lastProgress = now
-		}
-		// Server discards Initial only AFTER the authenticated packet's effects and
-		// receive ACK tracking are complete. Client does so after Handshake send.
-		if h.server && h.validated {
-			if _, ok := h.s.e.NextNumber(recovery.Initial); ok {
-				if e = h.s.Discard(recovery.Initial); e != nil {
-					fatal = e
-					return
-				}
-			}
-		}
-		fatal = h.finish(now)
+		fatal = h.receivePacket(p, now)
 	})
 	if fatal != nil {
 		return fatal
@@ -334,6 +301,38 @@ func (h *establishing) receive(ctx context.Context, b *netbatch.Batch, now time.
 		return nil
 	}
 	return err
+}
+
+// receivePacket consumes a borrowed datagram on either readiness path.
+func (h *establishing) receivePacket(p netbatch.Packet, now time.Duration) error {
+	if p.Peer != h.peer {
+		return nil
+	}
+	if h.server && !h.validated {
+		h.amp.receive(uint64(len(p.Data)))
+	}
+	if h.q != nil {
+		_, e := h.q.receivePacket(p, now)
+		return e
+	}
+	n, e := h.s.r.datagramECN(p.Data, p.ECN, now, false, h.validated, h.s.Notify, h.handle)
+	if e != nil {
+		return e
+	}
+	if n > 0 {
+		h.lastProgress = now
+	}
+	if h.server && h.validated {
+		if _, ok := h.s.e.NextNumber(recovery.Initial); ok {
+			if e = h.s.Discard(recovery.Initial); e != nil {
+				return e
+			}
+		}
+	}
+	return h.finish(now)
+}
+func (h *establishing) info() HandshakeInfo {
+	return HandshakeInfo{LocalCID: bytes.Clone(h.local), RemoteCID: bytes.Clone(h.s.remote), OriginalDestinationCID: bytes.Clone(h.original), Peer: h.peer, TLS: h.s.driver.ConnectionState(), BeforeValidationReceived: h.amp.received, BeforeValidationSent: h.amp.sent}
 }
 func (h *establishing) timer() recovery.Timer {
 	t := h.s.e.Timer(false)
@@ -540,7 +539,7 @@ func Establish(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, c 
 	}
 	l.q = h.q
 	l.ownsUnrunSession = true
-	info = HandshakeInfo{LocalCID: bytes.Clone(h.local), RemoteCID: bytes.Clone(h.s.remote), OriginalDestinationCID: bytes.Clone(h.original), Peer: h.peer, TLS: h.s.driver.ConnectionState(), BeforeValidationReceived: h.amp.received, BeforeValidationSent: h.amp.sent}
+	info = h.info()
 	success = true
 	return l, info, nil
 }

@@ -40,3 +40,18 @@ the shared socket, CID rotation and path migration are not implemented here.
 Per-session TX ownership, recovery and congestion state remain independent;
 the receive slab and native I/O descriptors are shared. No new payload queue,
 per-connection timer or worker. The existing distinct-socket API is retained.
+
+## Stage 19A: shared server handshake admission
+
+NewServerLoop uses the existing shared UDP batch and scheduler, with a bounded
+connection count covering both pending TLS and confirmed sessions. Original
+Initial CIDs are indexed by length and source address; local CIDs retain the
+existing 12-byte format. The existing establishing state drives TLS, address
+validation, loss/PTO and handshake deadlines. Confirmation transfers the same
+Sender/Recovery into Session. No extra socket, event loop, worker, RX slab or
+payload queue is introduced. Admission retains the pre-existing single Initial
+screening copy. Caller-supplied budgets are shared on the single owner.
+
+This is a server-side transport API, not a complete standalone CLI or TUIC.
+Shared client-side dialing, Retry, CID rotation, path migration and production
+interop/scale tests remain outside 19A.

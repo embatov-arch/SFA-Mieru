@@ -30,6 +30,10 @@ type loopMember struct {
 	shared                           bool
 	cid                              cidKey
 	retire                           atomic.Bool
+	handshake                        *establishing
+	limit                            time.Duration
+	handshakeBlock                   Blocked
+	initial                          initialRoute
 }
 
 // Join transfers a confirmed, not-yet-run Loop into l's descriptor set. Both
@@ -117,10 +121,13 @@ func (h *deadlineHeap) schedule(m *loopMember, at time.Duration) {
 // application datagram batch per ready turn. Blocked writes arm EPOLLOUT only
 // for this socket. No worker, per-session timer or copied payload is created.
 func (l *Loop) step(m *loopMember) (time.Duration, error) {
-	q, h := m.q, m.h
 	if m.retire.Load() {
 		return recovery.NoTime, ErrSessionClosed
 	}
+	if m.handshake != nil {
+		return l.stepHandshake(m)
+	}
+	q, h := m.q, m.h
 	now := l.now()
 	if e := q.check(now); e != nil {
 		return recovery.NoTime, e
@@ -187,6 +194,7 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 	var primary *loopMember
 	byFD := make(map[int]*loopMember, 1+len(l.joined))
 	byCID := make(map[cidKey]*loopMember)
+	initials := make(map[initialRoute]*loopMember)
 	blocked := make(map[*loopMember]struct{}) // only members waiting for shared EPOLLOUT
 	deadlines := make(deadlineHeap, 0, 1+len(l.joined))
 	ready := make([]*loopMember, 0, 1+len(l.joined))
@@ -231,12 +239,19 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 		deadlines.remove(m)
 		if m.shared {
 			delete(byCID, m.cid)
+			if m.initial.n != 0 {
+				delete(initials, m.initial)
+			}
 			delete(blocked, m)
 		} else {
 			delete(byFD, m.fd)
 			_ = syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_DEL, m.fd, nil)
 		}
-		m.q.Close(reason)
+		if m.handshake != nil {
+			m.handshake.dispose()
+		} else if m.q != nil {
+			m.q.Close(reason)
+		}
 		if m.h.Closed != nil {
 			m.h.Closed(reason)
 		}
@@ -366,11 +381,37 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 					// Never call a member's socket Receive on this descriptor.
 					_, e := shared.batch.TryReceive(func(p netbatch.Packet) {
 						key, ok := destinationCID(p.Data, shared.cidLen)
-						if !ok {
+						var m *loopMember
+						if ok {
+							m = byCID[key]
+						}
+						if m != nil && m.peer() != p.Peer {
+							m = nil
+						}
+						if m == nil && shared.listener != nil {
+							alias, valid := initialKey(p)
+							if valid {
+								m = initials[alias]
+								if m == nil && len(byCID) < shared.listener.MaxConnections {
+									m = l.admit(ctx, p, now, alias)
+									if m != nil {
+										byCID[m.cid] = m
+										initials[alias] = m
+									}
+								}
+							}
+						}
+						if m == nil || m.closed || m.retire.Load() {
 							return
 						}
-						m := byCID[key]
-						if m == nil || m.closed || m.retire.Load() || p.Peer != m.q.s.peer {
+						if m.handshake != nil {
+							e := l.receiveHandshake(m, p, now)
+							if e != nil {
+								lastErr = e
+								closeMember(m, e)
+								return
+							}
+							mark(m)
 							return
 						}
 						n, e := m.q.receivePacket(p, now)
