@@ -1,0 +1,124 @@
+package mqtrace
+
+import (
+	"encoding/binary"
+	"os"
+	"strconv"
+	"sync/atomic"
+	"syscall"
+	"time"
+	"unsafe"
+)
+
+const Capacity = 400000
+const Payload = 1100
+const (
+	AppOffer = iota
+	AppSend
+	TunRead
+	TunDemux
+	NatIn
+	NatQueued
+	NatOut
+	CopyRead
+	CopyWrite
+	TuicIn
+	TuicEncoded
+	QuicIn
+	QuicQueued
+	QuicPacked
+	QuicSent
+	QuicDecoded
+	QuicRxQueued
+	QuicRxOut
+	TuicDecoded
+	TuicQueued
+	TuicOut
+	NatReturn
+	TunWriteIn
+	TunWriteOK
+	AppRecv
+	Stages
+)
+
+var slots []uint32
+var epoch int64
+
+func init() {
+	path := os.Getenv("MQ_TRACE_FILE")
+	if path == "" {
+		return
+	}
+	var err error
+	epoch, err = strconv.ParseInt(os.Getenv("MQ_TRACE_EPOCH"), 10, 64)
+	if err != nil {
+		panic(err)
+	}
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0600)
+	if err != nil {
+		panic(err)
+	}
+	size := int64(Stages * Capacity * 4)
+	if err = f.Truncate(size); err != nil {
+		panic(err)
+	}
+	b, err := syscall.Mmap(int(f.Fd()), 0, int(size), syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+	if err != nil {
+		panic(err)
+	}
+	if err = f.Close(); err != nil {
+		panic(err)
+	}
+	slots = unsafe.Slice((*uint32)(unsafe.Pointer(&b[0])), Stages*Capacity)
+}
+
+// ID is seq+1, zero means not our exact synthetic datagram.
+func ID(b []byte) uint32 {
+	if slots == nil || len(b) != Payload || binary.LittleEndian.Uint64(b) != 0x314543415254514d {
+		return 0
+	}
+	id := binary.LittleEndian.Uint32(b[8:12])
+	if id >= Capacity {
+		return 0
+	}
+	return id + 1
+}
+func TuicID(b []byte) uint32 {
+	// Test uses IPv4, single unfragmented 1100B payload. Do not count control data.
+	if len(b) < Payload+10 || b[0] != 5 || b[1] != 2 || b[6] != 1 || b[7] != 0 {
+		return 0
+	}
+	if binary.BigEndian.Uint16(b[8:10]) != Payload {
+		return 0
+	}
+	return ID(b[len(b)-Payload:])
+}
+func MarkID(stage int, id uint32) {
+	if slots == nil || id == 0 || id > Capacity {
+		return
+	}
+	us := (time.Now().UnixNano()-epoch)/1000 + 1
+	if us <= 0 || us > int64(^uint32(0)) {
+		panic("trace clock out of range")
+	}
+	atomic.CompareAndSwapUint32(&slots[stage*Capacity+int(id)-1], 0, uint32(us))
+}
+func Mark(stage int, b []byte) { MarkID(stage, ID(b)) }
+func Tuic(stage int, b []byte) { MarkID(stage, TuicID(b)) }
+func IP(stage int, b []byte) {
+	// The fixture uses IPv4 UDP only. A virtio/GSO frame can contain several
+	// payloads after one header. Count only complete marked 1100-byte segments.
+	if slots == nil || len(b) < 28 || b[0]>>4 != 4 || b[9] != 17 {
+		return
+	}
+	h := int(b[0]&15) * 4
+	if h < 20 || h+8 > len(b) {
+		return
+	}
+	if binary.BigEndian.Uint16(b[6:8])&0x3fff != 0 {
+		return
+	}
+	for b = b[h+8:]; len(b) >= Payload; b = b[Payload:] {
+		Mark(stage, b[:Payload])
+	}
+}

@@ -1,0 +1,49 @@
+name: MirzaQUIC one-flow path trace
+on:
+  push:
+    branches: [mirzaquic-path-trace-1aebcc3-2f02c24295]
+permissions:
+  contents: read
+jobs:
+  trace:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          path: sing-box
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Build once with per-packet observations
+        run: bash ci/trace-build.sh
+      - name: One fixed-rate flow in each direction
+        run: sudo python3 ci/trace-run.py
+      - name: Preserve diagnostic output
+        if: always()
+        run: |
+          if [ -d trace-results ]; then
+            sudo chown -R "$(id -u):$(id -g)" trace-results
+            for f in trace-results/*.log; do [ ! -f "$f" ] || tail -n 25 "$f"; done
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mirzaquic-one-flow-trace
+          path: |
+            trace-results/*summary.*
+            trace-results/*.trace.gz
+            trace-results/*link-counters.json
+            trace-results/metadata.json
+            trace-results/*-epoch.json
+            trace-results/*.log
+          if-no-files-found: warn
