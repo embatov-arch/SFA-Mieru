@@ -11,8 +11,12 @@ ENV={k:v for k,v in os.environ.items() if not k.startswith('MQ_') and k!='GOMAXP
 ENV.update(MQ_DIRECT_PATH='1',MQ_TX_RING='1',MQ_UNIFIED_GRANT='1',MQ_ALL_GRANTS='1',MQ_GRANT_OVERLAP='1',MQ_TUN_QUANTUM='1',MQ_AUDIT='0')
 HZ=os.sysconf('SC_CLK_TCK'); children=[]; namespaces=[]
 def cmd(*args,ns=None,check=True):
- return sp.run((['ip','netns','exec',ns] if ns else [])+list(map(str,args)),check=check,text=True,stdout=sp.PIPE,stderr=sp.PIPE,env=ENV)
-def ip(ns,*args):return cmd('ip','-n',ns,*args)
+ argv=(['ip','netns','exec',ns] if ns else [])+list(map(str,args))
+ result=sp.run(argv,check=False,text=True,stdout=sp.PIPE,stderr=sp.PIPE,env=ENV)
+ if check and result.returncode:
+  raise RuntimeError(f'command failed ({result.returncode}): {argv!r}; stderr={result.stderr.strip()}; stdout={result.stdout.strip()}')
+ return result
+def ip(ns,*args,check=True):return cmd('ip','-n',ns,*args,check=check)
 def launch(ns,args,path):
  with path.open('w') as f: p=sp.Popen(['ip','netns','exec',ns]+list(map(str,args)),stdout=f,stderr=sp.STDOUT,env=ENV)
  children.append(p);return p
@@ -107,7 +111,9 @@ def one(variant,proto,rate,direction,rep,sc,cc):
 def main():
  for ns in (A,B,C):cmd('ip','netns','add',ns);namespaces.append(ns);ip(ns,'link','set','lo','up')
  ip(A,'link','add','veth0','type','veth','peer','name','veth1','netns',B);ip(B,'link','add','veth2','type','veth','peer','name','veth3','netns',C)
- for ns,dev,addr in [(A,'veth0','198.18.11.1/30'),(B,'veth1','198.18.11.2/30'),(B,'veth2','198.19.11.1/30'),(C,'veth3','198.19.11.2/30')]:ip(ns,'addr','add',addr,'dev',dev,'mtu','1500','up')
+ for ns,dev,addr in [(A,'veth0','198.18.11.1/30'),(B,'veth1','198.18.11.2/30'),(B,'veth2','198.19.11.1/30'),(C,'veth3','198.19.11.2/30')]:
+  ip(ns,'addr','add',addr,'dev',dev)
+  ip(ns,'link','set','dev',dev,'mtu','1500','up')
  ip(A,'route','add','default','via',SERVER);ip(C,'route','add','default','via','198.19.11.1')
  cert=OUT/'cert.pem';key=OUT/'key.pem';cmd('openssl','req','-x509','-newkey','ec','-pkeyopt','ec_paramgen_curve:prime256v1','-sha256','-nodes','-days','2','-subj','/CN=mirzaquic-test','-addext','subjectAltName=DNS:mirzaquic-test','-keyout',key,'-out',cert)
  u='11223344-5566-4788-99aa-bbccddeeff01';pw='mirza-local-test-only';tls={'enabled':True,'alpn':['h3'],'certificate_path':str(cert)}
