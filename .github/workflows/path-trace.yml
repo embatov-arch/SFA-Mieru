@@ -1,4 +1,4 @@
-name: MirzaQUIC direct path saturation trace
+name: MirzaQUIC native client and server saturation trace
 on:
   push:
     branches: [mirzaquic-direct-path-a452937]
@@ -34,7 +34,7 @@ jobs:
           if [ -d trace-results ]; then
             sudo chown -R "$(id -u):$(id -g)" trace-results
             for f in trace-results/*.log; do [ ! -f "$f" ] || tail -n 25 "$f"; done
-            grep -hE "^MQPHASE |^MQDNS_WIRE |^MQSETUP |^MQDNS_COMPLETE=|^MQCOPYMODE |^MQBATCH |^MQDIRECT" trace-results/*.log || true
+            grep -hE "^MQPHASE |^MQDNS_WIRE |^MQSETUP |^MQDNS_COMPLETE=|^MQCOPYMODE |^MQBATCH |^MQDIRECT|^MIRZAQUIC_NATIVE" trace-results/*.log || true
           fi
       - uses: actions/upload-artifact@v4
         if: always()

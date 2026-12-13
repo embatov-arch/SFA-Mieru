@@ -9,6 +9,7 @@ python3 ci/queue-fix.py
 python3 ci/trace-phases.py
 python3 ci/batch-restore.py
 python3 ci/direct-path.py
+python3 ci/native-server.py
 gcc -O2 -Wall -Wextra -Werror -o dist/mqtrace-traffic ci/trace-traffic.c
 cd sing-box
 CGO_ENABLED=0 go test -mod=mod github.com/sagernet/sing/common/canceler github.com/sagernet/sing/common/network -run '^(TestMQTimeoutPreservesPacketBatch|TestMQDirectOwnership)$' -count=1 -v

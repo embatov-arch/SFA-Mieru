@@ -5,8 +5,8 @@ BIN=ROOT/'dist/sing-box-trace'; TRAFFIC=ROOT/'dist/mqtrace-traffic'
 CAP=1200000; PAYLOAD=1100; SECONDS=3
 STAGES=['AppOffer','AppSend','TunRead','TunDemux','NatIn','NatQueued','NatOut','CopyRead','CopyWrite','TuicIn','TuicEncoded','QuicIn','QuicQueued','QuicPacked','QuicSent','QuicDecoded','QuicRxQueued','QuicRxOut','TuicDecoded','TuicQueued','TuicOut','NatReturn','TunWriteIn','TunWriteOK','AppRecv']
 # Each pair identifies a process and a real observation point in the same path.
-UP=[('app','AppOffer'),('app','AppSend'),('client','TunRead'),('client','TunDemux'),('client','NatIn'),('client','NatQueued'),('client','NatOut'),('client','CopyRead'),('client','TuicIn'),('client','TuicEncoded'),('client','QuicIn'),('client','QuicPacked'),('client','QuicSent'),('server','QuicDecoded'),('server','QuicRxQueued'),('server','QuicRxOut'),('server','TuicDecoded'),('server','TuicQueued'),('server','TuicOut'),('server','CopyRead'),('server','CopyWrite'),('endpoint','AppRecv')]
-DOWN=[('endpoint','AppOffer'),('endpoint','AppSend'),('server','CopyRead'),('server','TuicIn'),('server','TuicEncoded'),('server','QuicIn'),('server','QuicQueued'),('server','QuicPacked'),('server','QuicSent'),('client','QuicDecoded'),('client','TuicDecoded'),('client','TuicQueued'),('client','TuicOut'),('client','CopyRead'),('client','NatReturn'),('client','TunWriteIn'),('client','TunWriteOK'),('app','AppRecv')]
+UP=[('app','AppOffer'),('app','AppSend'),('client','TunRead'),('client','TunDemux'),('client','NatIn'),('client','NatQueued'),('client','NatOut'),('client','CopyRead'),('client','TuicIn'),('client','TuicEncoded'),('client','QuicIn'),('client','QuicPacked'),('client','QuicSent'),('server','QuicDecoded'),('server','TuicDecoded'),('server','TuicQueued'),('server','TuicOut'),('server','CopyRead'),('server','CopyWrite'),('endpoint','AppRecv')]
+DOWN=[('endpoint','AppOffer'),('endpoint','AppSend'),('server','CopyRead'),('server','TuicIn'),('server','TuicEncoded'),('server','QuicIn'),('server','QuicPacked'),('server','QuicSent'),('client','QuicDecoded'),('client','TuicDecoded'),('client','TuicQueued'),('client','TuicOut'),('client','CopyRead'),('client','NatReturn'),('client','TunWriteIn'),('client','TunWriteOK'),('app','AppRecv')]
 A,B,C=(f'mqt{os.getpid()}{x}' for x in 'abc');SERVER='198.18.11.2';TARGET='198.19.11.2'
 children=[]; namespaces=[]
 def cmd(*args,ns=None,check=True):return sp.run((['ip','netns','exec',ns] if ns else [])+list(map(str,args)),check=check,text=True,stdout=sp.PIPE,stderr=sp.PIPE)
@@ -85,7 +85,7 @@ def main():
     cc=config('client',{'log':{'level':'info'},'inbounds':[{'type':'tun','tag':'tun','interface_name':'mqa0','address':['172.30.0.1/30'],'mtu':1500,'auto_route':False,'auto_redirect':False,'dns_mode':'disabled'}],'outbounds':[{'type':'tuic','tag':'out','server':SERVER,'server_port':5443,'uuid':u,'password':pw,'congestion_control':'bbr','udp_relay_mode':'native','tls':{**tls,'server_name':'mirzaquic-test'}}],'dns':{'servers':[{'type':'udp','tag':'trace-dns','server':TARGET,'server_port':5353,'detour':'out'}],'final':'trace-dns'},'route':{'rules':[{'port':[53],'action':'hijack-dns'}],'final':'out'}})
     cmd(BIN,'check','-c',sc);cmd(BIN,'check','-c',cc)
     cpus=sorted(os.sched_getaffinity(0));assert len(cpus)>=2
-    (OUT/'metadata.json').write_text(json.dumps(dict(stages=STAGES,capacity=CAP,payload_bytes=PAYLOAD,max_source_seconds=SECONDS,target_mbps=None,unpaced=True,client_cpus=cpus[:2],server_cpus=cpus,format='little-endian uint32 microseconds from shared epoch plus one; zero missing; stage-major per role, seq starts zero',note='Linux isolated endpoint; UDP only, IPv4, fixed unfragmented payload; timestamps are first observation; rates use actual source window; cohort rate includes observed drain; NatAdmitted/TuicAdmitted are handoffs, not queue length; no instrumentation-free comparison; source shortfall visible; kernel link counters include headers and GSO; syscall success is not peer delivery'),indent=2))
+    (OUT/'metadata.json').write_text(json.dumps(dict(stages=STAGES,capacity=CAP,payload_bytes=PAYLOAD,max_source_seconds=SECONDS,target_mbps=None,unpaced=True,client_transport='MirzaQUIC',server_transport='MirzaQUIC',client_cpus=cpus[:2],server_cpus=cpus,format='little-endian uint32 microseconds from shared epoch plus one; zero missing; stage-major per role, seq starts zero',note='Linux isolated endpoint; UDP only, IPv4, fixed unfragmented payload; timestamps are first observation; rates use actual source window; cohort rate includes observed drain; NatAdmitted/TuicAdmitted are handoffs, not queue length; no instrumentation-free comparison; source shortfall visible; kernel link counters include headers and GSO; syscall success is not peer delivery'),indent=2))
     failed=[]
     for d,plan in [('up',UP),('down',DOWN)]:
         epoch=time.time_ns();ps=[]
@@ -100,7 +100,11 @@ def main():
             app=launch(A,[TRAFFIC,'client',d,TARGET],d,'app',epoch);ps.append(app)
             if app.wait(25)!=0 or endpoint.wait(25)!=0:raise RuntimeError('traffic failed; see app/endpoint logs')
             after=counters();(OUT/f'{d}-link-counters.json').write_text(json.dumps(dict(before=before,after=after),indent=2))
-            if 'MIRZAQUIC_PUREGO_SESSION=OK' not in (OUT/f'{d}-client.log').read_text():raise RuntimeError('MirzaQUIC session not confirmed')
+            if 'MIRZAQUIC_PUREGO_SESSION=OK' not in (OUT/f'{d}-client.log').read_text():raise RuntimeError('MirzaQUIC client session not confirmed')
+            server_log=(OUT/f'{d}-server.log').read_text()
+            for marker in ('MIRZAQUIC_NATIVE_SERVER=OK','MIRZAQUIC_NATIVE_AUTH=OK'):
+                if marker not in server_log:raise RuntimeError('Required native server proof missing: '+marker)
+            print('MQNATIVE_BOTH_SIDES=OK direction='+d,flush=True)
             if d=='up':
                 dns_server=launch(C,['python3',ROOT/'ci/trace-dns.py','server'],d,'dns-server',epoch);ps.append(dns_server)
                 wait_for(dns_server,lambda:'READY_DNS' in (OUT/f'{d}-dns-server.log').read_text(),'DNS upstream')
@@ -113,7 +117,7 @@ def main():
         for role in ('app','endpoint'):print((OUT/f'{d}-{role}.log').read_text(),end='',flush=True)
         try:
             report(d,plan)
-            for role,marker in [('client','source=nat'),('client','source=client-mirza'),('server','source=server-tuic')]:
+            for role,marker in [('client','source=nat'),('client','source=client-mirza'),('server','source=server-mirza')]:
                 log=(OUT/f'{d}-{role}.log').read_text()
                 if 'MQDIRECT '+marker+' attached=1' not in log:raise RuntimeError('required direct path did not attach: '+role+' '+marker)
             print('MQDIRECT_COMPLETE direction='+d,flush=True)
