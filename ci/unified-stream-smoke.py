@@ -56,7 +56,7 @@ def summary(j,proto):
  if proto=='udp':
   rx=received if 'lost_packets' in received else end.get('sum',{})
   if 'lost_packets' not in rx:raise RuntimeError('missing UDP receiver loss counters')
-  out.update(lost_packets=int(rx['lost_packets']),packets=int(rx['packets']),loss_pct=float(rx['lost_percent']),jitter_ms=float(rx['jitter_ms']))
+  out.update(lost_packets=int(rx['lost_packets']),packets=int(rx['packets']),loss_pct=float(rx['lost_percent']),jitter_ms=float(rx['jitter_ms']),delivery_shortfall_pct=max(0.0,100.0*(out['sent_bytes']-out['received_bytes'])/max(1,out['sent_bytes'])))
  else:out.update(retransmits=int(sent.get('retransmits',0)),loss_pct=None)
  return out
 def one(variant,proto,rate,direction,rep,sc,cc):
