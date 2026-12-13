@@ -1,4 +1,4 @@
-name: MirzaQUIC unified admission grant A/B
+name: MirzaQUIC controller-owned logical groups A/B
 on:
   push:
     branches: [mirzaquic-direct-path-a452937]
@@ -26,17 +26,17 @@ jobs:
           cache: false
       - name: Build once with per-packet observations
         run: bash ci/trace-build.sh
-      - name: Same-runner fixed admission versus native grant, one flow each direction per mode
+      - name: Same-runner previous grant versus controller-owned groups, one flow each direction per mode
         run: |
-          sudo env MQ_UNIFIED_GRANT=0 python3 ci/trace-run.py
-          sudo env MQ_UNIFIED_GRANT=1 python3 ci/trace-run.py
+          sudo env MQ_ALL_GRANTS=0 python3 ci/trace-run.py
+          sudo env MQ_ALL_GRANTS=1 python3 ci/trace-run.py
           python3 - <<'PYAB'
           import json,pathlib
           root=pathlib.Path('trace-results')
           for d in ('up','down'):
-              a=json.loads((root/'ring'/f'{d}-summary.json').read_text());b=json.loads((root/'unified'/f'{d}-summary.json').read_text())
+              a=json.loads((root/'unified'/f'{d}-summary.json').read_text());b=json.loads((root/'controlled'/f'{d}-summary.json').read_text())
               x=a[-1]['rate_mbps_window'];y=b[-1]['rate_mbps_window']
-              print('MQAB '+json.dumps(dict(direction=d,fixed_mbps=x,unified_mbps=y,delta_percent=round(100*(y/x-1),2),fixed_offered=a[0]['rate_mbps_window'],unified_offered=b[0]['rate_mbps_window'])))
+              print('MQAB '+json.dumps(dict(direction=d,unified_mbps=x,controlled_mbps=y,delta_percent=round(100*(y/x-1),2),unified_offered=a[0]['rate_mbps_window'],controlled_offered=b[0]['rate_mbps_window'])))
           PYAB
       - name: Preserve diagnostic output
         if: always()
