@@ -10,7 +10,7 @@ import (
 	"unsafe"
 )
 
-const Capacity = 1200000
+const Capacity = 4800000
 const Payload = 1100
 const (
 	AppOffer = iota

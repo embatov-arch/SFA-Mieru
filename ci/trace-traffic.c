@@ -11,7 +11,7 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
-#define CAPACITY 1200000
+#define CAPACITY 4800000
 #define PAYLOAD 1100
 #define STAGES 25
 #define APP_OFFER 0

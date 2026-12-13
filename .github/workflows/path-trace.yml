@@ -1,4 +1,4 @@
-name: MirzaQUIC native client and server saturation trace
+name: MirzaQUIC native single TX ring A/B
 on:
   push:
     branches: [mirzaquic-direct-path-a452937]
@@ -7,7 +7,7 @@ permissions:
 jobs:
   trace:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     env:
       CGO_ENABLED: '0'
     steps:
@@ -26,25 +26,35 @@ jobs:
           cache: false
       - name: Build once with per-packet observations
         run: bash ci/trace-build.sh
-      - name: One unpaced marked flow in each direction
-        run: sudo python3 ci/trace-run.py
+      - name: Same-runner native UDP A/B, one flow each direction per mode
+        run: |
+          sudo env MQ_TX_RING=0 python3 ci/trace-run.py
+          sudo env MQ_TX_RING=1 python3 ci/trace-run.py
+          python3 - <<'PYAB'
+          import json,pathlib
+          root=pathlib.Path('trace-results')
+          for d in ('up','down'):
+              a=json.loads((root/'sync'/f'{d}-summary.json').read_text());b=json.loads((root/'ring'/f'{d}-summary.json').read_text())
+              x=a[-1]['rate_mbps_window'];y=b[-1]['rate_mbps_window']
+              print('MQAB '+json.dumps(dict(direction=d,sync_mbps=x,ring_mbps=y,delta_percent=round(100*(y/x-1),2),sync_offered=a[0]['rate_mbps_window'],ring_offered=b[0]['rate_mbps_window'])))
+          PYAB
       - name: Preserve diagnostic output
         if: always()
         run: |
           if [ -d trace-results ]; then
             sudo chown -R "$(id -u):$(id -g)" trace-results
-            for f in trace-results/*.log; do [ ! -f "$f" ] || tail -n 25 "$f"; done
-            grep -hE "^MQPHASE |^MQDNS_WIRE |^MQSETUP |^MQDNS_COMPLETE=|^MQCOPYMODE |^MQBATCH |^MQDIRECT|^MIRZAQUIC_NATIVE" trace-results/*.log || true
+            for f in trace-results/*/*.log; do [ ! -f "$f" ] || tail -n 25 "$f"; done
+            grep -hE "^MQPHASE |^MQDNS_WIRE |^MQSETUP |^MQDNS_COMPLETE=|^MQCOPYMODE |^MQBATCH |^MQDIRECT|^MIRZAQUIC_NATIVE|^MQTXRING" trace-results/*/*.log || true
           fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: mirzaquic-direct-path-trace
           path: |
-            trace-results/*summary.*
-            trace-results/*.trace.gz
-            trace-results/*link-counters.json
-            trace-results/metadata.json
-            trace-results/*-epoch.json
-            trace-results/*.log
+            trace-results/*/*summary.*
+            trace-results/*/*.trace.gz
+            trace-results/*/*link-counters.json
+            trace-results/*/metadata.json
+            trace-results/*/*-epoch.json
+            trace-results/*/*.log
           if-no-files-found: warn

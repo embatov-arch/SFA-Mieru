@@ -1,18 +1,21 @@
 #!/usr/bin/env python3
-import array,csv,gzip,json,os,pathlib,signal,subprocess as sp,time
-ROOT=pathlib.Path(__file__).resolve().parent.parent; OUT=ROOT/'trace-results';OUT.mkdir(exist_ok=True)
+import array,csv,gzip,json,mmap,os,pathlib,signal,subprocess as sp,time
+ROOT=pathlib.Path(__file__).resolve().parent.parent; RING=os.environ.get('MQ_TX_RING','0')=='1'; MODE='ring' if RING else 'sync'; OUT=ROOT/'trace-results'/MODE;OUT.mkdir(parents=True,exist_ok=True)
 BIN=ROOT/'dist/sing-box-trace'; TRAFFIC=ROOT/'dist/mqtrace-traffic'
-CAP=1200000; PAYLOAD=1100; SECONDS=3
+CAP=4800000; PAYLOAD=1100; SECONDS=3
 STAGES=['AppOffer','AppSend','TunRead','TunDemux','NatIn','NatQueued','NatOut','CopyRead','CopyWrite','TuicIn','TuicEncoded','QuicIn','QuicQueued','QuicPacked','QuicSent','QuicDecoded','QuicRxQueued','QuicRxOut','TuicDecoded','TuicQueued','TuicOut','NatReturn','TunWriteIn','TunWriteOK','AppRecv']
 # Each pair identifies a process and a real observation point in the same path.
 UP=[('app','AppOffer'),('app','AppSend'),('client','TunRead'),('client','TunDemux'),('client','NatIn'),('client','NatQueued'),('client','NatOut'),('client','CopyRead'),('client','TuicIn'),('client','TuicEncoded'),('client','QuicIn'),('client','QuicPacked'),('client','QuicSent'),('server','QuicDecoded'),('server','TuicDecoded'),('server','TuicQueued'),('server','TuicOut'),('server','CopyRead'),('server','CopyWrite'),('endpoint','AppRecv')]
 DOWN=[('endpoint','AppOffer'),('endpoint','AppSend'),('server','CopyRead'),('server','TuicIn'),('server','TuicEncoded'),('server','QuicIn'),('server','QuicPacked'),('server','QuicSent'),('client','QuicDecoded'),('client','TuicDecoded'),('client','TuicQueued'),('client','TuicOut'),('client','CopyRead'),('client','NatReturn'),('client','TunWriteIn'),('client','TunWriteOK'),('app','AppRecv')]
+if RING:
+    UP.insert(UP.index(('client','TuicEncoded')),('client','QuicQueued'))
+    DOWN.insert(DOWN.index(('server','TuicEncoded')),('server','QuicQueued'))
 A,B,C=(f'mqt{os.getpid()}{x}' for x in 'abc');SERVER='198.18.11.2';TARGET='198.19.11.2'
 children=[]; namespaces=[]
 def cmd(*args,ns=None,check=True):return sp.run((['ip','netns','exec',ns] if ns else [])+list(map(str,args)),check=check,text=True,stdout=sp.PIPE,stderr=sp.PIPE)
 def ip(ns,*args):return cmd('ip','-n',ns,*args)
 def launch(ns,args,d,role,epoch,extra=None):
-    env={**os.environ,'MQ_TRACE_FILE':str(OUT/f'{d}-{role}.bin'),'MQ_TRACE_EPOCH':str(epoch),'MQ_DIRECT_PATH':'1',**(extra or {})}
+    env={**os.environ,'MQ_TRACE_FILE':str(OUT/f'{d}-{role}.bin'),'MQ_TRACE_EPOCH':str(epoch),'MQ_DIRECT_PATH':'1','MQ_TX_RING':'1' if RING else '0',**(extra or {})}
     with open(OUT/f'{d}-{role}.log','w') as f:p=sp.Popen(['ip','netns','exec',ns]+list(map(str,args)),stdout=f,stderr=sp.STDOUT,env=env)
     children.append(p);return p
 def stop(p):
@@ -37,10 +40,10 @@ def report(direction,plan):
     files={}; sizes=CAP*4*len(STAGES)
     for role in ('app','client','server','endpoint'):
         p=OUT/f'{direction}-{role}.bin';assert p.stat().st_size==sizes,(p,p.stat().st_size,sizes)
-        a=array.array('I');assert a.itemsize==4
-        with p.open('rb') as f:a.fromfile(f,CAP*len(STAGES))
-        files[role]=a
-    def values(role,stage):i=STAGES.index(stage)*CAP;return files[role][i:i+CAP]
+        with p.open('rb') as f:files[role]=mmap.mmap(f.fileno(),0,access=mmap.ACCESS_READ)
+    def values(role,stage):
+        i=STAGES.index(stage)*CAP*4;a=array.array('I');assert a.itemsize==4
+        a.frombytes(files[role][i:i+CAP*4]);return a
     source=values(*plan[0]); first=min((v for v in source if v),default=0)
     if first==0:raise RuntimeError('generator offered zero marked datagrams')
     end=max(max(source),max(values(*plan[1])))+1
@@ -61,7 +64,7 @@ def report(direction,plan):
         def percentile(p):return samples[min(len(samples)-1,int((len(samples)-1)*p))] if samples else None
         last=max(a) if n else 0
         label={'NatQueued':'NatAdmitted','TuicQueued':'TuicAdmitted'}.get(stage,stage)
-        row=dict(direction=direction,stage=role+'.'+label,unique_packets=n,payload_bytes=n*PAYLOAD,rate_mbps_window=round(in_window*PAYLOAD*8/window_us,3),cohort_mbps=round(n*PAYLOAD*8/max(window_us,last-first+1),3),source_window_us=window_us,last_observation_us=last-first+1 if n else None,before_window=early,after_window=late,missing_from_previous=missing,not_seen_at_previous=extra,matched_previous=shared,p50_delta_us=percentile(.5),p95_delta_us=percentile(.95),coverage='ok' if n else 'ZERO_CHECK_HOOK')
+        row=dict(mode=MODE,direction=direction,stage=role+'.'+label,unique_packets=n,payload_bytes=n*PAYLOAD,rate_mbps_window=round(in_window*PAYLOAD*8/window_us,3),cohort_mbps=round(n*PAYLOAD*8/max(window_us,last-first+1),3),source_window_us=window_us,last_observation_us=last-first+1 if n else None,before_window=early,after_window=late,missing_from_previous=missing,not_seen_at_previous=extra,matched_previous=shared,p50_delta_us=percentile(.5),p95_delta_us=percentile(.95),coverage='ok' if n else 'ZERO_CHECK_HOOK')
         rows.append(row);prev=ids;prev_stage=(role,stage);print('MQTRACE '+json.dumps(row,separators=(',',':')),flush=True)
     # CopyWrite confirmations after return (not chronological before the sink).
     for role in ('client','server'):
@@ -70,8 +73,10 @@ def report(direction,plan):
     (OUT/f'{direction}-summary.json').write_text(json.dumps(rows,indent=2))
     # Keep exact timestamps per observation with fast compression, not the huge
     # unused zero-filled regions for every role. Stage map is in metadata.
-    for role in files:
-        with gzip.open(OUT/f'{direction}-{role}.trace.gz','wb',compresslevel=1) as f:f.write(memoryview(files[role]).cast('B'))
+    for role,mm in files.items():
+        with gzip.open(OUT/f'{direction}-{role}.trace.gz','wb',compresslevel=1) as f:f.write(mm)
+        mm.close()
+        (OUT/f'{direction}-{role}.bin').unlink()
     if any(r['unique_packets']==0 for r in rows):raise RuntimeError('unobserved stage: do not infer loss across missing hook')
 
 def main():
@@ -85,7 +90,7 @@ def main():
     cc=config('client',{'log':{'level':'info'},'inbounds':[{'type':'tun','tag':'tun','interface_name':'mqa0','address':['172.30.0.1/30'],'mtu':1500,'auto_route':False,'auto_redirect':False,'dns_mode':'disabled'}],'outbounds':[{'type':'tuic','tag':'out','server':SERVER,'server_port':5443,'uuid':u,'password':pw,'congestion_control':'bbr','udp_relay_mode':'native','tls':{**tls,'server_name':'mirzaquic-test'}}],'dns':{'servers':[{'type':'udp','tag':'trace-dns','server':TARGET,'server_port':5353,'detour':'out'}],'final':'trace-dns'},'route':{'rules':[{'port':[53],'action':'hijack-dns'}],'final':'out'}})
     cmd(BIN,'check','-c',sc);cmd(BIN,'check','-c',cc)
     cpus=sorted(os.sched_getaffinity(0));assert len(cpus)>=2
-    (OUT/'metadata.json').write_text(json.dumps(dict(stages=STAGES,capacity=CAP,payload_bytes=PAYLOAD,max_source_seconds=SECONDS,target_mbps=None,unpaced=True,client_transport='MirzaQUIC',server_transport='MirzaQUIC',client_cpus=cpus[:2],server_cpus=cpus,format='little-endian uint32 microseconds from shared epoch plus one; zero missing; stage-major per role, seq starts zero',note='Linux isolated endpoint; UDP only, IPv4, fixed unfragmented payload; timestamps are first observation; rates use actual source window; cohort rate includes observed drain; NatAdmitted/TuicAdmitted are handoffs, not queue length; no instrumentation-free comparison; source shortfall visible; kernel link counters include headers and GSO; syscall success is not peer delivery'),indent=2))
+    (OUT/'metadata.json').write_text(json.dumps(dict(stages=STAGES,capacity=CAP,payload_bytes=PAYLOAD,max_source_seconds=SECONDS,target_mbps=None,unpaced=True,tx_mode=MODE,client_transport='MirzaQUIC',server_transport='MirzaQUIC',client_cpus=cpus[:2],server_cpus=cpus,format='little-endian uint32 microseconds from shared epoch plus one; zero missing; stage-major per role, seq starts zero',note='Linux isolated endpoint; UDP only, IPv4, fixed unfragmented payload; timestamps are first observation; rates use actual source window; cohort rate includes observed drain; NatAdmitted/TuicAdmitted are handoffs, not queue length; no instrumentation-free comparison; source shortfall visible; kernel link counters include headers and GSO; syscall success is not peer delivery'),indent=2))
     failed=[]
     for d,plan in [('up',UP),('down',DOWN)]:
         epoch=time.time_ns();ps=[]
@@ -120,7 +125,12 @@ def main():
             for role,marker in [('client','source=nat'),('client','source=client-mirza'),('server','source=server-mirza')]:
                 log=(OUT/f'{d}-{role}.log').read_text()
                 if 'MQDIRECT '+marker+' attached=1' not in log:raise RuntimeError('required direct path did not attach: '+role+' '+marker)
-            print('MQDIRECT_COMPLETE direction='+d,flush=True)
+            if RING:
+                sender='client' if d=='up' else 'server'
+                lines=[line for line in (OUT/f'{d}-{sender}.log').read_text().splitlines() if line.startswith('MQTXRING ')]
+                if not lines:raise RuntimeError('required TX ring was not used: '+sender)
+                for line in lines:print('MQTXRING_RESULT mode='+MODE+' direction='+d+' '+line,flush=True)
+            print('MQDIRECT_COMPLETE mode='+MODE+' direction='+d,flush=True)
         except Exception as e:failed.append(str(e));print('TRACE ERROR '+str(e),flush=True)
     if failed:raise RuntimeError('; '.join(failed))
     print('MQTRACE_COMPLETE=1',flush=True)
