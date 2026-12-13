@@ -40,6 +40,7 @@ type sharedSocket struct {
 	reserved map[cidKey]struct{}
 	pending  []*loopMember
 	listener *ServerSettings
+	client   *ClientSettings
 }
 
 // NewSharedLoop creates a confirmed-session owner for one unconnected UDP
@@ -106,7 +107,7 @@ func (l *Loop) Attach(q *Session, h LoopHooks) (*SharedSession, error) {
 		return nil, ErrLoopClosed
 	}
 	sh := l.shared
-	if sh == nil || sh.listener != nil || q == nil || q.closed != nil || q.s == nil || !q.s.peer.IsValid() || q.s.peer.Addr().Zone() != "" || len(q.s.r.cid) != sh.cidLen {
+	if sh == nil || sh.listener != nil || sh.client != nil || q == nil || q.closed != nil || q.s == nil || !q.s.peer.IsValid() || q.s.peer.Addr().Zone() != "" || len(q.s.r.cid) != sh.cidLen {
 		return nil, recovery.ErrState
 	}
 	b, ok := q.s.e.io.(*netbatch.Batch)

@@ -192,7 +192,11 @@ func (l *Loop) Close() error {
 		l.life.Unlock()
 		defer l.life.Lock()
 		for _, m := range pending {
-			m.q.Close(ErrLoopClosed)
+			if m.handshake != nil {
+				m.handshake.dispose()
+			} else if m.q != nil {
+				m.q.Close(ErrLoopClosed)
+			}
 			if m.h.Closed != nil {
 				m.h.Closed(ErrLoopClosed)
 			}

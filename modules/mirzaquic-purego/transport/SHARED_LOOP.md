@@ -55,3 +55,19 @@ screening copy. Caller-supplied budgets are shared on the single owner.
 This is a server-side transport API, not a complete standalone CLI or TUIC.
 Shared client-side dialing, Retry, CID rotation, path migration and production
 interop/scale tests remain outside 19A.
+
+## Stage 19B: shared outgoing TLS connections
+
+`NewClientLoop` owns a shared UDP batch and the existing readiness descriptors.
+`Dial` reserves a bounded slot and publishes only connection metadata. The
+same owner starts `establishing`, sends Initial, handles TLS and promotes
+confirmed state to Session. It does not allocate another batch or run another
+scheduler. Multiple connections to the same address are identified by their
+local CIDs. Connected runs once after confirmation; Closed reports failure or
+disposal; the handle can cancel a dial before confirmation. Socket flags are
+set once at construction. The application owns DNS, sockets and immutable
+settings. The existing single-peer Establish API remains available.
+
+This completes the shared client/server transport API, not wire interoperability
+or a standalone CLI. Retry, migration, CID rotation, graceful wire close,
+stateless reset, external interoperability and performance remain unverified.

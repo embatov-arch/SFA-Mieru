@@ -34,6 +34,7 @@ type loopMember struct {
 	limit                            time.Duration
 	handshakeBlock                   Blocked
 	initial                          initialRoute
+	connected                        func(HandshakeInfo, *SharedSession) error
 }
 
 // Join transfers a confirmed, not-yet-run Loop into l's descriptor set. Both
@@ -120,12 +121,12 @@ func (h *deadlineHeap) schedule(m *loopMember, at time.Duration) {
 // several sessions. At most one receive batch and one reliable flush plus one
 // application datagram batch per ready turn. Blocked writes arm EPOLLOUT only
 // for this socket. No worker, per-session timer or copied payload is created.
-func (l *Loop) step(m *loopMember) (time.Duration, error) {
+func (l *Loop) step(ctx context.Context, m *loopMember) (time.Duration, error) {
 	if m.retire.Load() {
 		return recovery.NoTime, ErrSessionClosed
 	}
 	if m.handshake != nil {
-		return l.stepHandshake(m)
+		return l.stepHandshake(ctx, m)
 	}
 	q, h := m.q, m.h
 	now := l.now()
@@ -306,7 +307,7 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 			if l.stopping.Load() {
 				return ErrLoopClosed
 			}
-			at, e := l.step(m)
+			at, e := l.step(ctx, m)
 			if e != nil {
 				lastErr = e
 				closeMember(m, e)

@@ -100,6 +100,10 @@ func (l *Loop) admit(ctx context.Context, p netbatch.Packet, now time.Duration, 
 }
 
 func (l *Loop) receiveHandshake(m *loopMember, p netbatch.Packet, now time.Duration) error {
+	// A dial request may have been indexed but not yet started by the owner.
+	if m.handshake.s == nil {
+		return nil
+	}
 	if now >= m.limit {
 		return ErrHandshakeTimeout
 	}
@@ -116,6 +120,14 @@ func (l *Loop) receiveHandshake(m *loopMember, p netbatch.Packet, now time.Durat
 	// Transfer the same sender/recovery/keys, not a second connection.
 	m.q = h.q
 	m.handshake = nil
+	if !h.server {
+		connected := m.connected
+		m.connected = nil
+		if connected != nil {
+			return connected(h.info(), &SharedSession{l: l, m: m})
+		}
+		return nil
+	}
 	cb, hooks, e := l.shared.listener.Accepted(h.info(), &SharedSession{l: l, m: m})
 	m.h = hooks
 	if e != nil {
@@ -124,12 +136,21 @@ func (l *Loop) receiveHandshake(m *loopMember, p netbatch.Packet, now time.Durat
 	m.q.cb = cb
 	return nil
 }
-func (l *Loop) stepHandshake(m *loopMember) (time.Duration, error) {
+func (l *Loop) stepHandshake(ctx context.Context, m *loopMember) (time.Duration, error) {
 	now := l.now()
+	h := m.handshake
+	if h.s == nil {
+		if h.server || now < 0 || now == recovery.NoTime {
+			return recovery.NoTime, recovery.ErrState
+		}
+		m.limit = addTime(now, h.cfg.Timeout)
+		if e := h.init(ctx, l.shared.batch, h.local, h.original, h.original, h.peer, now); e != nil {
+			return recovery.NoTime, e
+		}
+	}
 	if now >= m.limit {
 		return recovery.NoTime, ErrHandshakeTimeout
 	}
-	h := m.handshake
 	if !m.blocked && m.handshakeBlock != AmplificationBlocked {
 		out, e := h.flush(now)
 		if e != nil && !wouldBlock(e) {
