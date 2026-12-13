@@ -1,0 +1,28 @@
+name: MirzaQUIC pure-Go port checks
+on:
+  push:
+    branches: [mirzaquic-purego-port]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  netbatch:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: modules/mirzaquic-purego
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - run: go test -count=3 -v ./...
+      - run: go vet ./...
+      - run: GOOS=linux GOARCH=arm64 go build ./...
+      - run: GOOS=android GOARCH=arm64 go build ./...

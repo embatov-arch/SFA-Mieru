@@ -1,0 +1,294 @@
+//go:build linux && (amd64 || arm64)
+
+// Package netbatch is the Linux UDP packet I/O layer of the pure-Go port.
+// A Batch is owned by one event loop, not safe for concurrent calls.
+package netbatch
+
+import (
+	"encoding/binary"
+	"errors"
+	"net"
+	"net/netip"
+	"runtime"
+	"syscall"
+	"unsafe"
+)
+
+const (
+	BatchSize  = 64 // Linux GSO segment limit, not a transport window.
+	maxPayload = 65507
+	udpSegment = 103
+	udpGRO     = 104
+)
+
+// Linux mmsghdr on amd64 and arm64: msghdr plus unsigned int and ABI padding.
+type message struct {
+	Header syscall.Msghdr
+	Length uint32
+	_      uint32
+}
+type sockaddr [28]byte
+
+// Packet.Data is borrowed until Send returns; Peer is empty for connected sockets.
+// Send and receive support unzoned IPv4/IPv6; scoped addresses require a future extension.
+type Packet struct {
+	Data []byte
+	Peer netip.AddrPort
+}
+type Counters struct{ SendCalls, ReceiveCalls, SentPackets, ReceivedPackets, GSOMessages, GSOPackets, GROPackets, GSOFallbacks uint64 }
+type Batch struct {
+	raw    syscall.RawConn
+	gso    bool
+	stats  Counters
+	tx     [BatchSize]message
+	txiov  [BatchSize]syscall.Iovec
+	txaddr [BatchSize]sockaddr
+	txctrl [BatchSize][24]byte
+	ends   [BatchSize]int
+	rx     [BatchSize]message
+	rxiov  [BatchSize]syscall.Iovec
+	rxaddr [BatchSize]sockaddr
+	rxctrl [BatchSize][64]byte
+	rxbuf  []byte
+}
+
+// New preserves the caller's socket (including bind, mark and Android protection).
+// It does not own or close the socket. GRO is optional and its result is explicit.
+func New(c *net.UDPConn, gso, gro bool) (*Batch, bool, error) {
+	raw, e := c.SyscallConn()
+	if e != nil {
+		return nil, false, e
+	}
+	b := &Batch{raw: raw, gso: gso, rxbuf: make([]byte, BatchSize*65536)}
+	enabled := false
+	if gro {
+		e = raw.Control(func(fd uintptr) { enabled = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_UDP, udpGRO, 1) == nil })
+		if e != nil {
+			return nil, false, e
+		}
+	}
+	return b, enabled, nil
+}
+func (b *Batch) Stats() Counters { return b.stats }
+func encode(a netip.AddrPort, dst *sockaddr) (uint32, error) {
+	*dst = sockaddr{}
+	if !a.IsValid() {
+		return 0, nil
+	}
+	ip := a.Addr()
+	if ip.Zone() != "" {
+		return 0, errors.New("scoped IPv6 peer unsupported")
+	}
+	binary.BigEndian.PutUint16(dst[2:4], a.Port())
+	if ip.Is4() {
+		binary.NativeEndian.PutUint16(dst[:2], syscall.AF_INET)
+		v := ip.As4()
+		copy(dst[4:8], v[:])
+		return 16, nil
+	}
+	binary.NativeEndian.PutUint16(dst[:2], syscall.AF_INET6)
+	v := ip.As16()
+	copy(dst[8:24], v[:])
+	return 28, nil
+}
+func decode(a *sockaddr, n uint32) (netip.AddrPort, error) {
+	if n == 0 {
+		return netip.AddrPort{}, nil
+	}
+	port := binary.BigEndian.Uint16(a[2:4])
+	switch binary.NativeEndian.Uint16(a[:2]) {
+	case syscall.AF_INET:
+		if n < 16 {
+			break
+		}
+		return netip.AddrPortFrom(netip.AddrFrom4([4]byte(a[4:8])), port), nil
+	case syscall.AF_INET6:
+		if n < 28 {
+			break
+		}
+		if binary.NativeEndian.Uint32(a[24:28]) != 0 {
+			return netip.AddrPort{}, errors.New("scoped IPv6 peer unsupported")
+		}
+		return netip.AddrPortFrom(netip.AddrFrom16([16]byte(a[8:24])).Unmap(), port), nil
+	}
+	return netip.AddrPort{}, errors.New("invalid sockaddr")
+}
+func (b *Batch) plan(p []Packet) (int, error) {
+	m := 0
+	for i := 0; i < len(p); {
+		start := i
+		size := len(p[i].Data)
+		if size == 0 || size > maxPayload {
+			return 0, errors.New("invalid UDP payload length")
+		}
+		i++
+		if b.gso {
+			for i < len(p) && i-start < BatchSize && len(p[i].Data) == size && p[i].Peer == p[start].Peer && (i-start+1)*size <= maxPayload {
+				i++
+			}
+		}
+		for j := start; j < i; j++ {
+			b.txiov[j] = syscall.Iovec{Base: &p[j].Data[0], Len: uint64(len(p[j].Data))}
+		}
+		n, e := encode(p[start].Peer, &b.txaddr[m])
+		if e != nil {
+			return 0, e
+		}
+		h := syscall.Msghdr{Iov: &b.txiov[start], Iovlen: uint64(i - start)}
+		if n != 0 {
+			h.Name = &b.txaddr[m][0]
+			h.Namelen = n
+		}
+		if i-start > 1 {
+			c := &b.txctrl[m]
+			*c = [24]byte{}
+			ch := (*syscall.Cmsghdr)(unsafe.Pointer(&c[0]))
+			ch.Len = uint64(syscall.CmsgLen(2))
+			ch.Level = syscall.IPPROTO_UDP
+			ch.Type = udpSegment
+			binary.NativeEndian.PutUint16(c[syscall.CmsgLen(0):], uint16(size))
+			h.Control = &c[0]
+			h.Controllen = uint64(syscall.CmsgSpace(2))
+		}
+		b.tx[m] = message{Header: h}
+		b.ends[m] = i
+		m++
+	}
+	return m, nil
+}
+
+// TrySend sends up to BatchSize packets; n is the exact accepted prefix.
+// EAGAIN/partial send leaves the unsent suffix with the caller. No padding,
+// no payload copy, no waiting for more packets and no hidden packet queue.
+func (b *Batch) TrySend(p []Packet) (n int, err error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if len(p) > BatchSize {
+		p = p[:BatchSize]
+	}
+	defer func() { clear(b.tx[:]); clear(b.txiov[:]); runtime.KeepAlive(p) }()
+	for {
+		m, e := b.plan(p)
+		if e != nil {
+			return 0, e
+		}
+		var sent uintptr
+		var errno syscall.Errno
+		e = b.raw.Control(func(fd uintptr) {
+			for {
+				b.stats.SendCalls++
+				sent, _, errno = syscall.Syscall6(sysSendMmsg, fd, uintptr(unsafe.Pointer(&b.tx[0])), uintptr(m), syscall.MSG_DONTWAIT, 0, 0)
+				if errno != syscall.EINTR {
+					break
+				}
+			}
+		})
+		if e != nil {
+			return 0, e
+		}
+		if errno != 0 {
+			if b.gso && (errno == syscall.EINVAL || errno == syscall.EIO || errno == syscall.ENOPROTOOPT || errno == syscall.EOPNOTSUPP) {
+				b.gso = false
+				b.stats.GSOFallbacks++
+				continue
+			}
+			return 0, errno
+		}
+		if sent == 0 {
+			return 0, nil
+		}
+		n = b.ends[sent-1]
+		prev := 0
+		for i := 0; i < int(sent); i++ {
+			count := b.ends[i] - prev
+			if count > 1 {
+				b.stats.GSOMessages++
+				b.stats.GSOPackets += uint64(count)
+			}
+			prev = b.ends[i]
+		}
+		b.stats.SentPackets += uint64(n)
+		return n, nil
+	}
+}
+
+// TryReceive drains one batch without blocking. Packet data is a borrowed view,
+// valid only during consume. GRO splitting is a slice operation, not a copy.
+func (b *Batch) TryReceive(consume func(Packet)) (int, error) {
+	for i := range b.rx {
+		b.rxiov[i] = syscall.Iovec{Base: &b.rxbuf[i*65536], Len: 65536}
+		b.rx[i] = message{Header: syscall.Msghdr{Name: &b.rxaddr[i][0], Namelen: 28, Iov: &b.rxiov[i], Iovlen: 1, Control: &b.rxctrl[i][0], Controllen: 64}}
+	}
+	var got uintptr
+	var errno syscall.Errno
+	e := b.raw.Control(func(fd uintptr) {
+		for {
+			b.stats.ReceiveCalls++
+			got, _, errno = syscall.Syscall6(syscall.SYS_RECVMMSG, fd, uintptr(unsafe.Pointer(&b.rx[0])), BatchSize, syscall.MSG_DONTWAIT, 0, 0)
+			if errno != syscall.EINTR {
+				break
+			}
+		}
+	})
+	if e != nil {
+		return 0, e
+	}
+	if errno != 0 {
+		return 0, errno
+	}
+	runtime.KeepAlive(b)
+	total := 0
+	for i := 0; i < int(got); i++ {
+		h := &b.rx[i].Header
+		n := int(b.rx[i].Length)
+		if h.Flags&(syscall.MSG_TRUNC|syscall.MSG_CTRUNC) != 0 || n > 65536 {
+			return total, errors.New("truncated UDP packet")
+		}
+		if n == 0 {
+			continue
+		}
+		peer, e := decode(&b.rxaddr[i], h.Namelen)
+		if e != nil {
+			return total, e
+		}
+		seg := n
+		// Parse the small control buffer directly; no per-packet slice allocation.
+		ctrl := b.rxctrl[i][:int(h.Controllen)]
+		for len(ctrl) >= syscall.CmsgLen(0) {
+			ch := (*syscall.Cmsghdr)(unsafe.Pointer(&ctrl[0]))
+			l := int(ch.Len)
+			if l < syscall.CmsgLen(0) || l > len(ctrl) {
+				return total, errors.New("invalid UDP control")
+			}
+			if ch.Level == syscall.IPPROTO_UDP && ch.Type == udpGRO {
+				if l < syscall.CmsgLen(4) {
+					return total, errors.New("short GRO control")
+				}
+				seg = int(binary.NativeEndian.Uint32(ctrl[syscall.CmsgLen(0):]))
+				if seg <= 0 || seg > n {
+					return total, errors.New("invalid GRO size")
+				}
+			}
+			step := syscall.CmsgSpace(l - syscall.CmsgLen(0))
+			if step > len(ctrl) {
+				break
+			}
+			ctrl = ctrl[step:]
+		}
+		data := b.rxbuf[i*65536 : i*65536+n]
+		for off := 0; off < n; off += seg {
+			end := off + seg
+			if end > n {
+				end = n
+			}
+			consume(Packet{Data: data[off:end:end], Peer: peer})
+			total++
+			b.stats.ReceivedPackets++
+			if seg < n {
+				b.stats.GROPackets++
+			}
+		}
+	}
+	return total, nil
+}
