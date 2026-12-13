@@ -23,9 +23,11 @@ type IO interface {
 }
 
 type Engine struct {
-	io    IO
-	rec   *recovery.Recovery
-	pacer congestion.Pacer
+	io            IO
+	rec           *recovery.Recovery
+	pacer         congestion.Pacer
+	lastEliciting time.Duration
+	elicitingSent uint64
 	// Scratch descriptors only; no payload storage or second packet ledger.
 	tx [netbatch.BatchSize]netbatch.Packet
 }
@@ -187,6 +189,10 @@ func (e *Engine) send(now time.Duration, packets []Datagram, probe bool) (SendRe
 		if commitErr := e.rec.Sent(d.Space, p); commitErr != nil {
 			return SendResult{Accepted: i}, commitErr
 		} // prevalidated
+		if p.AckEliciting {
+			e.lastEliciting = now
+			e.elicitingSent++
+		}
 		if p.InFlight {
 			sentBytes += p.Size
 		}

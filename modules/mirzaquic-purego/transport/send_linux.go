@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	refCrypto uint8 = 1
-	refStream uint8 = 2
+	refCrypto  uint8 = 1
+	refStream  uint8 = 2
+	refControl uint8 = 3
 )
 
 type sendRange struct {
@@ -49,6 +50,9 @@ type Sender struct {
 	batch         [netbatch.BatchSize]Datagram
 	ackScratch    []byte
 	failed        error
+	controls      map[controlKey]controlFrame
+	controlGen    uint64
+	controlSent   func(wire.Frame)
 }
 type SendSettings struct {
 	LocalCID, RemoteCID []byte
@@ -127,6 +131,10 @@ func (s *Sender) find(sp recovery.Space, f recovery.FrameRef) *source {
 }
 func (s *Sender) Notify(ev recovery.Event) {
 	f := ev.Packet.Frame
+	if f.Kind == refControl {
+		s.notifyControl(ev)
+		return
+	}
 	t := s.find(ev.Space, f)
 	if t == nil {
 		return
@@ -190,6 +198,11 @@ func (s *Sender) Pending() bool {
 		}
 	}
 	if s.keys(recovery.Application) != nil {
+		for _, c := range s.controls {
+			if c.pending {
+				return true
+			}
+		}
 		for _, id := range s.order {
 			if s.streams[id].pending() {
 				return true
@@ -372,6 +385,11 @@ func (s *Sender) Flush(now time.Duration) (SendResult, error) {
 		}
 	}
 	if s.keys(recovery.Application) != nil {
+		for key, c := range s.controls {
+			if c.pending {
+				return s.flushControl(now, key, c, false)
+			}
+		}
 		for range s.order {
 			id := s.order[s.cursor]
 			s.cursor = (s.cursor + 1) % len(s.order)
@@ -558,6 +576,12 @@ func (s *Sender) Probe(now time.Duration, confirmed bool) (SendResult, error) {
 	var ref recovery.FrameRef
 	if p, ok := s.e.rec.ProbeCandidate(sp); ok {
 		r := p.Frame
+		if r.Kind == refControl {
+			key := controlKey{r.Offset, r.StreamID}
+			if c, ok := s.controls[key]; ok && c.generation == r.Length {
+				return s.flushControl(now, key, c, true)
+			}
+		}
 		if t := s.find(sp, r); t != nil {
 			end := r.Offset + r.Length
 			off, data, err := t.tx.Unacked(r.Offset, end)

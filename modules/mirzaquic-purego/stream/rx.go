@@ -189,3 +189,14 @@ func (r *RX) Reset(final uint64) error {
 	r.frags = nil
 	return nil
 }
+
+// Limit is the advertised stream credit. Abort discards local storage when the
+// entire connection terminates; it does not pretend a RESET was received.
+func (r *RX) Limit() uint64 { return r.limit }
+func (r *RX) Abort() {
+	for _, f := range r.frags {
+		r.budget.release(uint64(cap(f.data)))
+	}
+	r.frags = nil
+	r.reset = true
+}
