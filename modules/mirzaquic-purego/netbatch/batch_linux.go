@@ -292,3 +292,40 @@ func (b *Batch) TryReceive(consume func(Packet)) (int, error) {
 	}
 	return total, nil
 }
+
+// EnablePMTU prevents IP fragmentation and lets authenticated QUIC probes
+// discover the packetization limit instead of trusting an ICMP size claim.
+// This changes only the caller-owned UDP socket supplied to Batch.
+func (b *Batch) EnablePMTU() error {
+	var err error
+	e := b.raw.Control(func(fd uintptr) {
+		f := int(fd)
+		domain, x := syscall.GetsockoptInt(f, syscall.SOL_SOCKET, syscall.SO_DOMAIN)
+		if x != nil {
+			err = x
+			return
+		}
+		if domain == syscall.AF_INET6 {
+			err = syscall.SetsockoptInt(f, syscall.IPPROTO_IPV6, syscall.IPV6_MTU_DISCOVER, syscall.IP_PMTUDISC_PROBE)
+			if err != nil {
+				return
+			}
+			v6only, x := syscall.GetsockoptInt(f, syscall.IPPROTO_IPV6, syscall.IPV6_V6ONLY)
+			if x != nil {
+				err = x
+				return
+			}
+			if v6only != 0 {
+				return
+			}
+		} else if domain != syscall.AF_INET {
+			err = syscall.EAFNOSUPPORT
+			return
+		}
+		err = syscall.SetsockoptInt(f, syscall.IPPROTO_IP, syscall.IP_MTU_DISCOVER, syscall.IP_PMTUDISC_PROBE)
+	})
+	if e != nil {
+		return e
+	}
+	return err
+}

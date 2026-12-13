@@ -42,6 +42,7 @@ type Sender struct {
 	local, remote []byte
 	peer          netip.AddrPort
 	mtu           int
+	pmtu          pathMTU
 	crypto        [3]*source
 	streams       map[uint64]*source
 	order         []uint64
@@ -130,6 +131,7 @@ func (s *Sender) find(sp recovery.Space, f recovery.FrameRef) *source {
 	return nil
 }
 func (s *Sender) Notify(ev recovery.Event) {
+	s.pmtu.event(s.mtu, ev)
 	f := ev.Packet.Frame
 	if f.Kind == refControl {
 		s.notifyControl(ev)
@@ -215,6 +217,9 @@ func (s *Sender) Pending() bool {
 // maxPlain accounts for the real CID and QUIC length field, rather than a
 // fixed payload ceiling. Packet number length is currently four bytes.
 func (s *Sender) maxPlain(sp recovery.Space) int {
+	return s.maxPlainAt(sp, s.mtu)
+}
+func (s *Sender) maxPlainAt(sp recovery.Space, mtu int) int {
 	kind := wire.Short
 	var scid []byte
 	if sp != recovery.Application {
@@ -225,12 +230,12 @@ func (s *Sender) maxPlain(sp recovery.Space) int {
 		}
 	}
 	var buf [64]byte
-	h, _, _ := wire.AppendHeader(buf[:0], kind, s.remote, scid, nil, 0, 4, s.mtu)
-	n := s.mtu - len(h) - 16
+	h, _, _ := wire.AppendHeader(buf[:0], kind, s.remote, scid, nil, 0, 4, mtu)
+	n := mtu - len(h) - 16
 	// A long-header varint can become shorter when the payload is reduced.
 	for {
 		h, _, _ = wire.AppendHeader(buf[:0], kind, s.remote, scid, nil, 0, 4, n)
-		next := s.mtu - len(h) - 16
+		next := mtu - len(h) - 16
 		if next <= n {
 			return n
 		}
@@ -302,6 +307,9 @@ func (s *Sender) batchBlocked(now time.Duration, bytes, packet uint64) Blocked {
 // Header is written directly into the packet slab, followed by its frames.
 // Initial datagrams are padded to the largest encodable length within MTU.
 func (s *Sender) packet(sp recovery.Space, pn uint64, b []byte, frame wire.Frame, ack []byte) (Datagram, error) {
+	return s.packetAt(sp, pn, b, frame, ack, s.mtu, sp == recovery.Initial)
+}
+func (s *Sender) packetAt(sp recovery.Space, pn uint64, b []byte, frame wire.Frame, ack []byte, mtu int, pad bool) (Datagram, error) {
 	var d Datagram
 	k := s.keys(sp)
 	if k == nil {
@@ -313,15 +321,15 @@ func (s *Sender) packet(sp recovery.Space, pn uint64, b []byte, frame wire.Frame
 		n = framePlainLen(frame)
 	}
 	plain := n
-	if sp == recovery.Initial {
-		plain = s.maxPlain(sp)
+	if pad {
+		plain = s.maxPlainAt(sp, mtu)
 	}
 	if plain < n {
 		return d, wire.ErrTruncated
 	}
 
 	b, off, err := wire.AppendHeader(b[:0], kind, s.remote, scid, nil, pn, 4, plain)
-	if err != nil || len(b)+plain+16 > s.mtu {
+	if err != nil || len(b)+plain+16 > mtu {
 		return d, wire.ErrTruncated
 	}
 	if len(ack) > 0 {

@@ -181,3 +181,25 @@ func (c *Controller) RefreshRenoPacing(rtt time.Duration) {
 		c.reno.pace(rtt)
 	}
 }
+
+// SetPayload updates the active algorithm in place. Existing byte-valued
+// congestion window, sampler, recovery epoch and pacer are not replaced.
+func (c *Controller) SetPayload(payload uint64, rtt time.Duration) {
+	if payload < 1200 || payload > 65507 {
+		return
+	}
+	switch c.algorithm {
+	case RenoAlgorithm:
+		c.reno.Payload = payload
+		c.reno.pace(rtt)
+	case CubicAlgorithm:
+		c.cubic.Payload = payload
+		c.cubic.pace(rtt)
+	case BBRAlgorithm:
+		c.bbr.Payload = payload
+		c.bbr.Pacing = BBRRatePacing(c.bbr.Pacing, c.bbr.bw, payload, c.bbr.pacingGain, c.bbr.fullBWReached)
+	case BrutalAlgorithm:
+		c.brutal.Payload = payload
+		c.brutal.Pacing.Quantum = SendQuantum(c.brutal.Pacing.Interval, payload, 10)
+	}
+}

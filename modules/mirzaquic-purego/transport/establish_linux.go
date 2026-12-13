@@ -146,6 +146,7 @@ func (h *establishing) init(ctx context.Context, b *netbatch.Batch, local, origi
 	}
 	cc := h.cfg.Congestion
 	cc.Now = now
+	cc.Payload = basePayload
 	e, err := New(b, h.cfg.InitialRTT, 25*time.Millisecond, cc)
 	if err != nil {
 		return err
@@ -159,6 +160,8 @@ func (h *establishing) init(ctx context.Context, b *netbatch.Batch, local, origi
 		return err
 	}
 	h.s = s
+	s.setPathMTU(basePayload)
+	s.pmtu.enabled = h.cfg.MTU > basePayload
 	cs, ss := wire.InitialSecrets(h.original)
 	rx, tx := ss, cs
 	if h.server {
@@ -464,6 +467,11 @@ func Establish(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, c 
 	b, _, e := netbatch.New(socket, c.GSO, c.GRO)
 	if e != nil {
 		return nil, info, e
+	}
+	if c.MTU > basePayload {
+		if e = b.EnablePMTU(); e != nil {
+			return nil, info, e
+		}
 	}
 	if !server {
 		local, e := randomCID()

@@ -97,10 +97,16 @@ func NewSession(s *Sender, c SessionSettings) (*Session, error) {
 		return nil, err
 	}
 	s.e.rec.MaxAckDelay = ms(numeric(peer, handshake.MaxAckDelay))
-	// The controller and packetizer must agree on payload size. Until path MTU
-	// updates are integrated, reject a smaller peer MTU rather than silently diverge.
-	if uint64(s.mtu) > numeric(peer, handshake.MaxUDPPayloadSize) {
-		return nil, wire.ErrUnsupported
+	// Clamp the outgoing ceiling to the peer's advertised receive limit.
+	// The slab already reserves the configured upper bound.
+	limit := int(min(uint64(len(s.slab)/netbatch.BatchSize), numeric(peer, handshake.MaxUDPPayloadSize)))
+	if limit < basePayload {
+		return nil, wire.ErrInvalid
+	}
+	s.pmtu.limit = limit
+	s.pmtu.confirmed = true
+	if s.mtu > limit {
+		s.setPathMTU(limit)
 	}
 	s.controlSent = q.controlAccepted
 	return q, nil
@@ -472,6 +478,7 @@ func (q *Session) Receive(now time.Duration) (int, error) {
 		return 0, e
 	}
 	n, e := q.s.r.Receive(now, true, true, func(p netbatch.Packet) bool { return p.Peer == q.s.peer }, q.s.Notify, q.Handle)
+	q.s.applyPathMTU()
 	if n > 0 {
 		q.lastActivity = now
 		q.sentSinceReceive = false
@@ -519,6 +526,7 @@ func (q *Session) Flush(now time.Duration) (SendResult, error) {
 	if e := q.ensureKeys(now); e != nil {
 		return SendResult{}, e
 	}
+	q.s.applyPathMTU()
 	var out SendResult
 	var e error
 	tm := q.s.e.Timer(true)
@@ -526,7 +534,12 @@ func (q *Session) Flush(now time.Duration) (SendResult, error) {
 		if tm.Kind == recovery.LossTimer {
 			_, e = q.s.ExpireLoss(now, true)
 		} else if tm.Kind == recovery.PTOTimer {
+			// Repeated PTO at a larger size may indicate a path black hole.
+			if q.s.e.rec.PTOCount >= 2 {
+				q.s.fallbackPathMTU()
+			}
 			out, e = q.s.Probe(now, true)
+			out, e = q.s.handlePathSendError(out, e)
 			q.observeSend()
 			if errors.Is(e, wire.ErrKeyLimit) {
 				q.Close(e)
@@ -535,7 +548,15 @@ func (q *Session) Flush(now time.Duration) (SendResult, error) {
 		}
 	}
 	if e == nil {
-		out, e = q.s.Flush(now)
+		// No extra packet queue: submit a discovery probe through the same Engine.
+		// Do not starve ordinary traffic if the larger probe cannot fit CWND.
+		if q.s.pmtu.canProbe(q.s.mtu) && q.s.e.rec.Controller().Available(q.s.e.Flight()) >= uint64(q.s.pmtu.candidate(q.s.mtu)) {
+			out, e = q.s.sendPathProbe(now)
+		}
+		if e == nil && out.Accepted == 0 && out.Blocked == NotBlocked {
+			out, e = q.s.Flush(now)
+		}
+		out, e = q.s.handlePathSendError(out, e)
 	}
 	q.observeSend()
 	if errors.Is(e, wire.ErrKeyLimit) {
@@ -550,7 +571,13 @@ func (q *Session) SendDatagrams(now time.Duration, b [][]byte) (SendResult, erro
 	if e := q.ensureKeys(now); e != nil {
 		return SendResult{}, e
 	}
+	q.s.applyPathMTU()
 	out, e := q.s.SendDatagrams(now, b, q.datagramLimit)
+	// Do not report a rejected application DATAGRAM as accepted. The owner
+	// must resize/drop it according to the new payload limit.
+	if errors.Is(e, syscall.EMSGSIZE) {
+		q.s.fallbackPathMTU()
+	}
 	q.observeSend()
 	if errors.Is(e, wire.ErrKeyLimit) {
 		q.Close(e)
@@ -587,7 +614,8 @@ func (q *Session) Deadline(now time.Duration, blocked Blocked) time.Duration {
 			at = min(at, a.Deadline())
 		}
 	}
-	if q.s.Pending() && blocked != CongestionWindow && q.s.e.Flight() < q.s.e.Window() {
+	probeReady := q.s.pmtu.canProbe(q.s.mtu) && q.s.e.rec.Controller().Available(q.s.e.Flight()) >= uint64(q.s.pmtu.candidate(q.s.mtu))
+	if (q.s.Pending() || probeReady) && blocked != CongestionWindow && q.s.e.Flight() < q.s.e.Window() {
 		if p, ok := q.s.e.pacer.Deadline(); ok {
 			at = min(at, p)
 		} else {
