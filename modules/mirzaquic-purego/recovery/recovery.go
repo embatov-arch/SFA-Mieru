@@ -6,6 +6,7 @@ package recovery
 import (
 	"errors"
 	"math"
+	"mirzaquic/purego/congestion"
 	"mirzaquic/purego/wire"
 	"sort"
 	"time"
@@ -108,6 +109,8 @@ type Packet struct {
 	Sent                              time.Duration
 	Size                              uint64
 	AckEliciting, InFlight, PMTUProbe bool
+	// Rate is filled by Recovery.Sent; the caller must not supply a snapshot.
+	Rate congestion.Snapshot
 }
 type EventKind uint8
 
@@ -152,7 +155,9 @@ type Recovery struct {
 	MaxUDPPayload uint64
 	PTOCount      uint32
 	Flight        uint64
-	spaces        [spaceCount]packetSpace
+	// Rate is shared across packet number spaces, as in ngtcp2.
+	Rate   congestion.Sampler
+	spaces [spaceCount]packetSpace
 }
 
 func New(initialRTT, maxAckDelay time.Duration, maxUDP uint64) *Recovery {
@@ -208,14 +213,15 @@ func (r *Recovery) Sent(sp Space, p Packet) error {
 	}
 	s.next++
 	s.lastSent = p.Sent
-	s.entries = append(s.entries, entry{p: p})
 	if p.InFlight {
 		r.Flight += p.Size
 		s.flight += p.Size
 		if !p.PMTUProbe {
 			s.ccFlight += p.Size
 		}
+		p.Rate = r.Rate.OnSent(p.Sent, p.Size, r.Flight)
 	}
+	s.entries = append(s.entries, entry{p: p})
 	if p.AckEliciting {
 		s.eliciting++
 		s.lastEliciting = p.Sent
@@ -278,6 +284,7 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 	j := len(s.entries) - 1
 	anyEliciting := false
 	largestNew := false
+	rateAcked := false
 	for {
 		rg, ok, _ := it.Next()
 		if !ok {
@@ -308,6 +315,10 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 				}
 			}
 			out.AckPackets++
+			if p.InFlight {
+				r.Rate.OnAcked(p.Rate, p.Sent, now, p.Size)
+				rateAcked = true
+			}
 			e.state = terminal
 			s.dead++
 			emit(notify, Event{Acked, sp, p, spurious})
@@ -325,6 +336,9 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 	}
 	if anyEliciting && peerValidated {
 		r.PTOCount = 0
+	}
+	if rateAcked {
+		r.Rate.EndACK(r.RTT.Min)
 	}
 	r.detect(sp, now, &out, notify)
 	s.trim()
@@ -357,6 +371,7 @@ func (r *Recovery) detect(sp Space, now time.Duration, out *Result, notify Notif
 				out.LostBytes += p.Size
 				if !p.PMTUProbe {
 					out.CongestionLostBytes += p.Size
+					r.Rate.OnLost(p.Size)
 				}
 			}
 			emit(notify, Event{Lost, sp, p, false})
