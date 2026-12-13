@@ -11,14 +11,14 @@
 #include <sys/socket.h>
 #include <time.h>
 #include <unistd.h>
-#define CAPACITY 400000
+#define CAPACITY 1200000
 #define PAYLOAD 1100
 #define STAGES 25
 #define APP_OFFER 0
 #define APP_SEND 1
 #define APP_RECV 24
 #define BATCH 64
-#define SLOTS 3000
+#define DURATION_NS 3000000000LL
 static uint32_t *trace;
 static int64_t epoch;
 static void fail(const char *s){perror(s);exit(1);}
@@ -29,21 +29,18 @@ static void sleepuntil(int64_t at){struct timespec t={.tv_sec=at/1000000000,.tv_
 static void sendflow(int fd){
  char payload[BATCH][PAYLOAD];struct iovec iov[BATCH];struct mmsghdr msg[BATCH];memset(msg,0,sizeof msg);
  for(int i=0;i<BATCH;i++){memset(payload[i],0x57,PAYLOAD);memcpy(payload[i],"MQTRACE1",8);iov[i]=(struct iovec){payload[i],PAYLOAD};msg[i].msg_hdr.msg_iov=&iov[i];msg[i].msg_hdr.msg_iovlen=1;}
- uint32_t offered=0,sent=0,skipped=0;int64_t start=ns(CLOCK_MONOTONIC)+100000000;uint32_t id=0;
- for(int slot=0;slot<SLOTS;slot++){
-   int64_t at=start+(int64_t)slot*1000000;sleepuntil(at);
-   uint32_t end=(uint64_t)(slot+1)*125000/PAYLOAD;
-   if(ns(CLOCK_MONOTONIC)>at+2000000){skipped+=end-id;id=end;continue;}
-   while(id<end){unsigned n=end-id;if(n>BATCH)n=BATCH;for(unsigned i=0;i<n;i++){uint32_t x=id+i;memcpy(payload[i]+8,&x,4);mark(APP_OFFER,x);}offered+=n;
-     int r;do{r=sendmmsg(fd,msg,n,MSG_DONTWAIT);}while(r<0&&errno==EINTR);
-     if(r<0){if(errno!=EAGAIN&&errno!=ENOBUFS&&errno!=ENOMEM)fail("sendmmsg");r=0;}
-     for(int i=0;i<r;i++){mark(APP_SEND,id+i);}sent+=(unsigned)r;id+=n;
-   }
+ uint32_t offered=0,sent=0,source_drop=0,id=0;int64_t start=ns(CLOCK_MONOTONIC),end=start+DURATION_NS;
+ while(id<CAPACITY&&ns(CLOCK_MONOTONIC)<end){
+   unsigned n=CAPACITY-id;if(n>BATCH)n=BATCH;
+   for(unsigned i=0;i<n;i++){uint32_t x=id+i;memcpy(payload[i]+8,&x,4);mark(APP_OFFER,x);}offered+=n;
+   int r;do{r=sendmmsg(fd,msg,n,MSG_DONTWAIT);}while(r<0&&errno==EINTR);
+   if(r<0){if(errno!=EAGAIN&&errno!=ENOBUFS&&errno!=ENOMEM)fail("sendmmsg");r=0;}
+   for(int i=0;i<r;i++){mark(APP_SEND,id+i);}sent+=(unsigned)r;source_drop+=n-(unsigned)r;id+=n;
  }
- printf("SOURCE intended=%u offered=%u accepted=%u skipped_late=%u elapsed_ms=%.3f\n",id,offered,sent,skipped,(ns(CLOCK_MONOTONIC)-start)/1e6);fflush(stdout);
+ printf("SOURCE unpaced=1 offered=%u accepted=%u source_drop=%u cap_hit=%u elapsed_ms=%.3f\n",offered,sent,source_drop,id==CAPACITY,(ns(CLOCK_MONOTONIC)-start)/1e6);fflush(stdout);
 }
 static void recvflow(int fd){char payload[BATCH][2048];struct iovec iov[BATCH];struct mmsghdr msg[BATCH];memset(msg,0,sizeof msg);for(int i=0;i<BATCH;i++){iov[i]=(struct iovec){payload[i],sizeof payload[i]};msg[i].msg_hdr.msg_iov=&iov[i];msg[i].msg_hdr.msg_iovlen=1;}
- int64_t until=ns(CLOCK_MONOTONIC)+5500000000LL;unsigned count=0;while(ns(CLOCK_MONOTONIC)<until){int r=recvmmsg(fd,msg,BATCH,MSG_DONTWAIT,NULL);if(r<0){if(errno==EINTR)continue;if(errno==EAGAIN){struct pollfd p={fd,POLLIN,0};poll(&p,1,20);continue;}fail("recvmmsg");}for(int i=0;i<r;i++)if(msg[i].msg_len==PAYLOAD&&!memcmp(payload[i],"MQTRACE1",8)){uint32_t id;memcpy(&id,payload[i]+8,4);mark(APP_RECV,id);count++;}}
+ int64_t until=ns(CLOCK_MONOTONIC)+6500000000LL;unsigned count=0;while(ns(CLOCK_MONOTONIC)<until){int r=recvmmsg(fd,msg,BATCH,MSG_DONTWAIT,NULL);if(r<0){if(errno==EINTR)continue;if(errno==EAGAIN){struct pollfd p={fd,POLLIN,0};poll(&p,1,20);continue;}fail("recvmmsg");}for(int i=0;i<r;i++)if(msg[i].msg_len==PAYLOAD&&!memcmp(payload[i],"MQTRACE1",8)){uint32_t id;memcpy(&id,payload[i]+8,4);mark(APP_RECV,id);count++;}}
  printf("DEST datagrams=%u\n",count);fflush(stdout);
 }
 int main(int argc,char **argv){if(argc!=4){fprintf(stderr,"usage: traffic client|endpoint up|down address\n");return 2;}inittrace();int endpoint=!strcmp(argv[1],"endpoint"),up=!strcmp(argv[2],"up");int fd=socket(AF_INET,SOCK_DGRAM,0);if(fd<0)fail("socket");int buf=4*1024*1024;setsockopt(fd,SOL_SOCKET,SO_RCVBUF,&buf,sizeof buf);setsockopt(fd,SOL_SOCKET,SO_SNDBUF,&buf,sizeof buf);struct sockaddr_in a={.sin_family=AF_INET,.sin_port=htons(15555)};if(inet_pton(AF_INET,argv[3],&a.sin_addr)!=1)return 2;

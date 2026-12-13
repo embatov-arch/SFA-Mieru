@@ -1,7 +1,7 @@
-name: MirzaQUIC one-flow path trace
+name: MirzaQUIC direct path saturation trace
 on:
   push:
-    branches: [mirzaquic-path-trace-1aebcc3-2f02c24295]
+    branches: [mirzaquic-direct-path-a452937]
 permissions:
   contents: read
 jobs:
@@ -26,7 +26,7 @@ jobs:
           cache: false
       - name: Build once with per-packet observations
         run: bash ci/trace-build.sh
-      - name: One fixed-rate flow in each direction
+      - name: One unpaced marked flow in each direction
         run: sudo python3 ci/trace-run.py
       - name: Preserve diagnostic output
         if: always()
@@ -34,12 +34,12 @@ jobs:
           if [ -d trace-results ]; then
             sudo chown -R "$(id -u):$(id -g)" trace-results
             for f in trace-results/*.log; do [ ! -f "$f" ] || tail -n 25 "$f"; done
-            grep -hE "^MQPHASE |^MQDNS_WIRE |^MQSETUP |^MQDNS_COMPLETE=|^MQCOPYMODE |^MQBATCH " trace-results/*.log || true
+            grep -hE "^MQPHASE |^MQDNS_WIRE |^MQSETUP |^MQDNS_COMPLETE=|^MQCOPYMODE |^MQBATCH |^MQDIRECT" trace-results/*.log || true
           fi
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mirzaquic-one-flow-trace
+          name: mirzaquic-direct-path-trace
           path: |
             trace-results/*summary.*
             trace-results/*.trace.gz
