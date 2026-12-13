@@ -48,3 +48,26 @@ jobs:
           go-version: '1.27.4'
           cache: false
       - run: go test -mod=mod -count=1 -v -timeout=40s ./...
+  performance-quic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: modules/mirzaquic-purego/interop
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Paired QUIC throughput and resource matrix
+        run: bash run-performance.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mirzaquic-performance-results
+          path: modules/mirzaquic-purego/interop/perf-results/
