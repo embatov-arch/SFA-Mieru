@@ -104,13 +104,22 @@ func (r RTT) PTO(maxDelay time.Duration) time.Duration {
 // it remains valid until Acked, Retired or Discarded. Lost is NOT terminal.
 // InFlight includes ACK-eliciting packets and packets with padding.
 // PMTUProbe suppresses congestion loss bytes for a probe, not flight accounting.
+// FrameRef describes a single reliable frame without retaining payload slices.
+// Zero Kind means there is no reliable data in the packet.
+type FrameRef struct {
+	Kind                     uint8
+	StreamID, Offset, Length uint64
+	FIN                      bool
+}
+
 type Packet struct {
 	Number, Tag                       uint64
 	Sent                              time.Duration
 	Size                              uint64
 	AckEliciting, InFlight, PMTUProbe bool
 	// Rate is filled by Recovery.Sent; the caller must not supply a snapshot.
-	Rate congestion.Snapshot
+	Rate  congestion.Snapshot
+	Frame FrameRef
 }
 type EventKind uint8
 

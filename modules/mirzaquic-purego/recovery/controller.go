@@ -70,3 +70,19 @@ func (r *Recovery) feedback(out Result, now time.Duration) {
 	// callback above; Brutal still receives packet-loss counts.
 	c.OnFeedback(congestion.Feedback{Ack: a, Now: now, SmoothedRTT: r.pacingRTT(), Flight: r.Flight, AckedPackets: out.CongestionAckPackets, LostPackets: out.CongestionLostPackets})
 }
+
+// ProbeCandidate returns the oldest outstanding ACK-eliciting packet in a
+// space. PTO does not declare it lost. Payload remains owned by the sender.
+func (r *Recovery) ProbeCandidate(sp Space) (Packet, bool) {
+	if sp >= spaceCount {
+		return Packet{}, false
+	}
+	s := &r.spaces[sp]
+	for i := s.head; i < len(s.entries); i++ {
+		e := &s.entries[i]
+		if e.state == pending && e.p.AckEliciting {
+			return e.p, true
+		}
+	}
+	return Packet{}, false
+}
