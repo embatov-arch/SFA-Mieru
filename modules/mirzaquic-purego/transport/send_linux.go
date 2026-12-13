@@ -53,6 +53,7 @@ type Sender struct {
 	failed        error
 	controls      map[controlKey]controlFrame
 	controlGen    uint64
+	peerCIDs      map[uint64]peerCID
 	controlSent   func(wire.Frame)
 }
 type SendSettings struct {

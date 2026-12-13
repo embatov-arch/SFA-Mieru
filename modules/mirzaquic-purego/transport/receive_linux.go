@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"mirzaquic/purego/handshake"
 	"mirzaquic/purego/netbatch"
 	"mirzaquic/purego/recovery"
@@ -275,8 +276,8 @@ func (r *Receiver) datagramECN(data []byte, ecn uint8, now time.Duration, confir
 				e = handle(sp, f)
 			}
 			if e != nil {
-				r.failed = e
-				return count, e
+				r.failed = fmt.Errorf("authenticated frame %#x space %d: %w", f.Type, sp, e)
+				return count, r.failed
 			}
 		}
 		if _, e = a.RecordECN(pn, now, eliciting, ecn); e != nil {

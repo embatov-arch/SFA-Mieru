@@ -4,6 +4,7 @@ package transport
 
 import (
 	"errors"
+	"fmt"
 	"mirzaquic/purego/handshake"
 	"mirzaquic/purego/netbatch"
 	"mirzaquic/purego/recovery"
@@ -356,6 +357,10 @@ func (q *Session) Handle(sp recovery.Space, f wire.Frame) error {
 		k := int(f.Type - wire.FrameMaxStreamsBidi)
 		q.peerLimit[k] = max(q.peerLimit[k], f.Value)
 		return nil
+	case f.Type == wire.FrameNewToken && !q.server:
+		return nil // No future-connection token cache.
+	case f.Type == wire.FrameNewConnectionID:
+		return q.s.recordPeerCID(f, q.local)
 	case f.Type == wire.FrameHandshakeDone && !q.server:
 		return nil // repeated HANDSHAKE_DONE after confirmation
 	case f.Type == wire.FrameDatagram || f.Type == wire.FrameDatagramLen:
@@ -369,7 +374,7 @@ func (q *Session) Handle(sp recovery.Space, f wire.Frame) error {
 		_, e := q.incoming(f.StreamID, true)
 		return e
 	default:
-		return wire.ErrUnsupported
+		return fmt.Errorf("session frame %#x: %w", f.Type, wire.ErrUnsupported)
 	}
 }
 

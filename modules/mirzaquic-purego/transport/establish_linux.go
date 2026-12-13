@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"math"
 	"mirzaquic/purego/congestion"
 	"mirzaquic/purego/handshake"
@@ -109,7 +110,7 @@ func initialCandidate(b []byte) (wire.Header, bool) {
 		return wire.Header{}, false
 	}
 	h, e := wire.ParseHeader(b, 0)
-	if e != nil || h.Kind != wire.Initial || len(h.DCID) < 8 || len(h.SCID) == 0 || len(h.Token) != 0 {
+	if e != nil || h.Kind != wire.Initial || len(h.DCID) < 8 || len(h.Token) != 0 {
 		return wire.Header{}, false
 	}
 	cs, _ := wire.InitialSecrets(h.DCID)
@@ -196,9 +197,6 @@ func (h *establishing) init(ctx context.Context, b *netbatch.Batch, local, origi
 }
 func (h *establishing) authenticated(sp recovery.Space, p wire.Header) (bool, bool) {
 	if sp == recovery.Initial && !h.learned {
-		if len(p.SCID) == 0 {
-			return false, false
-		}
 		if h.s.driver.BindPeerInitialSource(p.SCID) != nil || h.s.SetRemoteCID(p.SCID) != nil {
 			return false, false
 		}
@@ -220,6 +218,17 @@ func (h *establishing) handle(sp recovery.Space, f wire.Frame) error {
 		return nil
 	case wire.FrameConnectionClose, wire.FrameApplicationClose:
 		return ErrSessionClosed
+	case wire.FrameNewToken:
+		if h.server || sp != recovery.Application {
+			return ErrProtocol
+		}
+		// Optional future-connection token; no token cache in this transport.
+		return nil
+	case wire.FrameNewConnectionID:
+		if sp != recovery.Application {
+			return ErrProtocol
+		}
+		return h.s.recordPeerCID(f, h.params)
 	case wire.FrameHandshakeDone:
 		if h.server || sp != recovery.Application || !h.s.driver.Done() {
 			return ErrProtocol
@@ -233,7 +242,7 @@ func (h *establishing) handle(sp recovery.Space, f wire.Frame) error {
 	}
 	// The first standalone version expects the peer not to send application
 	// frames before HANDSHAKE_DONE. Full early application delivery is pending.
-	return wire.ErrUnsupported
+	return fmt.Errorf("handshake frame %#x: %w", f.Type, wire.ErrUnsupported)
 }
 func (h *establishing) finish(now time.Duration) error {
 	if h.q != nil {
