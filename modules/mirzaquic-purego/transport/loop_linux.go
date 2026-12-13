@@ -34,6 +34,11 @@ type Loop struct {
 	started, finished bool
 	ownsUnrunSession  bool
 	stopping          atomic.Bool
+	// Joined membership is immutable after Run starts. The lifetime lock also
+	// protects coalesced application wake metadata, never packet IO.
+	joined      []*loopMember
+	wakePrimary bool
+	wakeMembers []*loopMember
 }
 
 type LoopStats struct {
@@ -46,6 +51,8 @@ type LoopStats struct {
 // reliable/control flush. Return whether there is an unsent suffix; retain it
 // outside the loop. A pending result with no progress must report why blocked.
 type LoopHooks struct {
+	// Closed is invoked by the owner after local session disposal.
+	Closed    func(error)
 	Work      func(*Session, time.Duration) error
 	Datagrams func(*Session, time.Duration) (pending bool, result SendResult, err error)
 }
@@ -151,7 +158,12 @@ func (l *Loop) signalLocked() error {
 
 // Wake coalesces application notifications. Publish work to application-owned
 // synchronized state BEFORE signalling. The counter contains no payload.
-func (l *Loop) Wake() error { l.life.Lock(); defer l.life.Unlock(); return l.signalLocked() }
+func (l *Loop) Wake() error {
+	l.life.Lock()
+	defer l.life.Unlock()
+	l.wakePrimary = true
+	return l.signalLocked()
+}
 
 // Close requests shutdown. During Run the owner alone releases resources.
 // When Run was never called, close only readiness descriptors, not Session.
@@ -168,6 +180,14 @@ func (l *Loop) Close() error {
 	if l.ownsUnrunSession && l.q != nil {
 		l.q.Close(nil)
 	}
+	for _, m := range l.joined {
+		if m.owned {
+			m.q.Close(nil)
+		}
+		m.closed = true
+	}
+	l.joined = nil
+	l.wakeMembers = nil
 	l.closeFDs()
 	l.finished = true
 	return nil
@@ -176,17 +196,20 @@ func (l *Loop) Close() error {
 // Stats may be read only after Run returns (or before starting it).
 func (l *Loop) Stats() LoopStats { return l.stats }
 func (l *Loop) setWritable(enable bool) error {
-	if l.writeInterest == enable {
+	return l.setSocketWritable(l.fd, &l.writeInterest, enable)
+}
+func (l *Loop) setSocketWritable(fd int, current *bool, enable bool) error {
+	if *current == enable {
 		return nil
 	}
 	events := uint32(syscall.EPOLLIN)
 	if enable {
 		events |= syscall.EPOLLOUT
 	}
-	if e := syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_MOD, l.fd, &syscall.EpollEvent{Events: events, Fd: int32(l.fd)}); e != nil {
+	if e := syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_MOD, fd, &syscall.EpollEvent{Events: events, Fd: int32(fd)}); e != nil {
 		return e
 	}
-	l.writeInterest = enable
+	*current = enable
 	return nil
 }
 func (l *Loop) arm(at, now time.Duration) error {
@@ -250,124 +273,66 @@ func (l *Loop) Run(ctx context.Context, h LoopHooks) (err error) {
 		l.life.Unlock()
 		return ErrLoopStarted
 	}
+	if l.q == nil {
+		l.life.Unlock()
+		return recovery.ErrState
+	}
 	l.started = true
 	l.life.Unlock()
-	stop := context.AfterFunc(ctx, func() { _ = l.Wake() })
-	defer func() {
-		stop()
-		l.q.Close(err)
-		l.life.Lock()
-		l.closeFDs()
-		l.finished = true
-		l.life.Unlock()
-	}()
-	readable, blocked := false, false
-	for {
-		if e := ctx.Err(); e != nil {
-			return e
-		}
-		if l.stopping.Load() {
-			return ErrLoopClosed
-		}
-		l.stats.Iterations++
-		now := l.now()
-		if e := l.q.check(now); e != nil {
-			return e
-		}
-		if readable {
-			// One batch per turn; level-triggered readiness preserves any suffix and
-			// allows ACKs, timers and application work a chance before the next batch.
-			if _, e := l.q.Receive(now); e != nil && !wouldBlock(e) {
-				return e
-			}
-			readable = false
-		}
-		if h.Work != nil {
-			if e := h.Work(l.q, l.now()); e != nil {
-				return e
-			}
-		}
-		now = l.now()
-		if e := l.q.check(now); e != nil {
-			return e
-		}
-		reliableBlock := NotBlocked
-		if !blocked {
-			out, e := l.q.Flush(now)
-			if e != nil && !wouldBlock(e) {
-				return e
-			}
-			reliableBlock = out.Blocked
-			blocked = wouldBlock(e) || out.Blocked == SocketBackpressure
-		}
-		appPending := false
-		appBlock := NotBlocked
-		if !blocked && h.Datagrams != nil {
-			pending, out, e := h.Datagrams(l.q, l.now())
-			if e != nil && !wouldBlock(e) {
-				return e
-			}
-			appPending, appBlock = pending, out.Blocked
-			blocked = wouldBlock(e) || out.Blocked == SocketBackpressure
-			if pending && !blocked && out.Accepted == 0 && (out.Blocked == NotBlocked || out.Blocked == BatchQuantum) {
-				return ErrDatagramWork
-			}
-		}
-		if blocked {
-			reliableBlock = SocketBackpressure
-		}
-		now = l.now()
-		at := l.q.Deadline(now, reliableBlock)
-		if appPending && !blocked && appBlock != CongestionWindow {
-			// Application retains any unsent DATAGRAMs; pacing comes from the same
-			// engine and is armed only while application reports pending work.
-			if p, ok := l.q.s.e.pacer.Deadline(); ok {
-				at = min(at, p)
-			} else {
-				at = min(at, now)
-			}
-		}
-		rd, wr, e := l.wait(at, now, blocked)
-		if e != nil {
-			return e
-		}
-		readable = rd
-		if wr {
-			blocked = false
-		}
-
-	}
+	return l.runSessions(ctx, h)
 }
 
-// wait is shared by the handshake and established-session phases.
-func (l *Loop) wait(at, now time.Duration, blocked bool) (readable, writable bool, err error) {
-	var events [3]syscall.EpollEvent
-	if e := l.setWritable(blocked); e != nil {
-		return false, false, e
-	}
+// poll is the only epoll wait and timerfd arming path for both handshakes and
+// confirmed sessions, single or shared. The caller supplies descriptor policy.
+func (l *Loop) poll(at, now time.Duration, events []syscall.EpollEvent) (int, error) {
 	if e := l.arm(at, now); e != nil {
-		return false, false, e
+		return 0, e
 	}
 	timeout := -1
 	if at <= now {
 		timeout = 0
 		l.stats.ImmediateWaits++
 	}
-	var n int
 	for {
 		l.stats.Waits++
-		var e error
-		n, e = syscall.EpollWait(l.ep, events[:], timeout)
-		// Go runtime signals can interrupt a blocking syscall. Restart the
-		// same wait; they are not application or transport events.
+		n, e := syscall.EpollWait(l.ep, events, timeout)
 		if e == syscall.EINTR {
 			continue
 		}
-		if e != nil {
-			return false, false, e
-		}
-		break
+		return n, e
 	}
+}
+func (l *Loop) counterEvent(fd int) (bool, error) {
+	switch fd {
+	case l.wake:
+		if e := drainCounter(fd); e != nil {
+			return true, e
+		}
+		l.stats.AppWake++
+	case l.timer:
+		if e := drainCounter(fd); e != nil {
+			return true, e
+		}
+		l.armedAt = recovery.NoTime
+		l.stats.TimerWake++
+	default:
+		return false, nil
+	}
+	return true, nil
+}
+
+// wait drives the pre-confirmation single-socket handshake through the same
+// poll and counter machinery as the confirmed-session scheduler.
+func (l *Loop) wait(at, now time.Duration, blocked bool) (readable, writable bool, err error) {
+	var events [3]syscall.EpollEvent
+	if e := l.setWritable(blocked); e != nil {
+		return false, false, e
+	}
+	n, e := l.poll(at, now, events[:])
+	if e != nil {
+		return false, false, e
+	}
+
 	for _, ev := range events[:n] {
 		switch int(ev.Fd) {
 		case l.fd:
@@ -382,17 +347,10 @@ func (l *Loop) wait(at, now time.Duration, blocked bool) (readable, writable boo
 				writable = true
 				l.stats.WriteReady++
 			}
-		case l.wake:
-			if e := drainCounter(l.wake); e != nil {
+		default:
+			if _, e := l.counterEvent(int(ev.Fd)); e != nil {
 				return false, false, e
 			}
-			l.stats.AppWake++
-		case l.timer:
-			if e := drainCounter(l.timer); e != nil {
-				return false, false, e
-			}
-			l.armedAt = recovery.NoTime
-			l.stats.TimerWake++
 		}
 	}
 	return readable, writable, nil
