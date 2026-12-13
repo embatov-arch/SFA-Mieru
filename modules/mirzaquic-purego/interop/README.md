@@ -140,3 +140,15 @@ is reported explicitly; the caller can discard that packet without replaying
 accepted fragments. No new queue, timer, worker or socket. The connected QUIC
 interop test verifies mixed sizes, IPv4/IPv6/domain addresses, empty payloads
 and fragmented datagrams. The legacy sing-box adapter is not yet switched.
+
+### Stage 21B3: borrowed application-to-owner handoff
+`tuicbridge.BatchWriter` exposes one synchronous borrowed batch submission
+from an application producer to the existing owner. It binds once to the
+existing `SharedSession.Wake`; the existing `Datagrams` hook drives the cursor.
+No extra queue, payload copy, worker, polling or new timer. Concurrent writes
+return explicit busy rather than enqueueing. A completion signal is reused.
+Cancellation and closure detach the borrowed references before returning,
+including any already accepted complete packets and partial fragment status.
+The connected external QUIC test now exercises this handoff. This is not yet
+wired to the sing-box adapter or TUN; producer ownership and adapter stream
+lifetime remain separate integration work.

@@ -64,7 +64,7 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 	var auth [50]byte
 	auth[0] = 5
 	copy(auth[2:18], user[:])
-	ready, sendBatch := make(chan struct{}, 1), make(chan struct{}, 1)
+	ready := make(chan struct{}, 1)
 	closed := make(chan error, 1)
 	received := make(chan []byte, 1)
 	cfg.Callbacks.Datagram = func(b []byte) {
@@ -75,8 +75,7 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 	}
 	var backing [count][3000]byte
 	var batch [count]tuicbridge.Packet
-	var scratch tuicbridge.Batch
-	var cursor tuicbridge.Cursor
+	writer := tuicbridge.NewBatchWriter()
 	addresses := [][]byte{
 		{1, 127, 0, 0, 1, 0, 53},
 		{2, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 53},
@@ -90,9 +89,10 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 		}
 		batch[i] = tuicbridge.Packet{Association: uint16(42 + i%2), Sequence: uint16(i), Address: addresses[i%len(addresses)], Payload: data}
 	}
-	authenticated, enabled, sentAuth := false, false, false
+	authenticated, sentAuth := false, false
 	hooks := transport.LoopHooks{
 		Closed: func(e error) {
+			writer.Closed(e)
 			select {
 			case closed <- e:
 			default:
@@ -112,18 +112,7 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 			sentAuth = true
 			return nil
 		},
-		Datagrams: func(q *transport.Session, at time.Duration) (bool, transport.SendResult, error) {
-			select {
-			case <-sendBatch:
-				enabled = true
-			default:
-			}
-			if !enabled || cursor.Done(batch[:]) {
-				return false, transport.SendResult{}, nil
-			}
-			out, e := scratch.Send(q, at, batch[:], &cursor)
-			return !cursor.Done(batch[:]), out, e
-		},
+		Datagrams: writer.Datagrams,
 	}
 	h, err := l.Dial(peer.AddrPort(), cfg, hooks, func(info transport.HandshakeInfo, _ *transport.SharedSession) error {
 		state := info.TLS
@@ -138,6 +127,9 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 		return nil
 	})
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err = writer.Bind(h.Wake); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
@@ -190,10 +182,11 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 	}
 	clear(expected)
 	t.Log("TUIC v5 TLS exporter auth bytes PASS; original connected UDP socket PASS")
-	sendBatch <- struct{}{}
-	if err = h.Wake(); err != nil {
-		t.Fatal(err)
+	result, err := writer.WriteBatch(ctx, batch[:])
+	if err != nil || result.Completed != count || result.Partial {
+		t.Fatalf("borrowed batch: %+v %v", result, err)
 	}
+	t.Log("application batch rendezvous PASS")
 	// Independent receiver; verify the TUIC wire bytes and reconstruct
 	// mixed packets, including empty UDP and multi-fragment payloads.
 	var pieces [count][][]byte
