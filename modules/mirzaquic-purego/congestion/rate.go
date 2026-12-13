@@ -19,6 +19,7 @@ type Snapshot struct {
 type Sample struct {
 	Interval, PriorAt, SendElapsed, AckElapsed time.Duration
 	Delivered, PriorDelivered, LastID          uint64
+	InFlight, LostAtSend                       uint64
 	AppLimited, HasPrior, Valid                bool
 }
 
@@ -68,6 +69,8 @@ func (s *Sampler) OnAcked(p Snapshot, sent, now time.Duration, size uint64) {
 		r.PriorDelivered = p.Delivered
 		r.PriorAt = p.DeliveredAt
 		r.AppLimited = p.AppLimited
+		r.InFlight = p.InFlight
+		r.LostAtSend = p.Lost
 		r.SendElapsed = sent - p.FirstSent
 		r.AckElapsed = now - p.DeliveredAt
 		r.LastID = p.ID

@@ -156,8 +156,11 @@ type Recovery struct {
 	PTOCount      uint32
 	Flight        uint64
 	// Rate is shared across packet number spaces, as in ngtcp2.
-	Rate   congestion.Sampler
-	spaces [spaceCount]packetSpace
+	Rate           congestion.Sampler
+	spaces         [spaceCount]packetSpace
+	controller     *congestion.Controller
+	congestionLost uint64
+	lossConfirmed  bool
 }
 
 func New(initialRTT, maxAckDelay time.Duration, maxUDP uint64) *Recovery {
@@ -201,15 +204,16 @@ func (s *packetSpace) trim() {
 // This first port requires consecutive packet numbers starting at zero; deliberate
 // skip packet numbers are not supported yet. Timestamps are monotonic durations.
 func (r *Recovery) Sent(sp Space, p Packet) error {
-	if sp >= spaceCount || p.Number > wire.MaxVarint || p.Sent < 0 || p.Sent == NoTime || p.Size == 0 || (p.AckEliciting && !p.InFlight) || (p.PMTUProbe && !p.InFlight) {
+	number, ok := r.NextNumber(sp)
+	if !ok {
 		return ErrState
+	}
+	if err := r.ValidateSend(sp, p, number, r.Flight); err != nil {
+		return err
 	}
 	s := &r.spaces[sp]
-	if s.discarded || p.Number != s.next || (s.next > 0 && p.Sent < s.lastSent) {
-		return ErrState
-	}
-	if p.InFlight && p.Size > math.MaxUint64-r.Flight {
-		return ErrState
+	if p.InFlight && r.controller != nil {
+		r.controller.OnTransmit(p.Sent, r.Flight)
 	}
 	s.next++
 	s.lastSent = p.Sent
@@ -249,6 +253,11 @@ type Result struct {
 	AckPackets, LostPackets, SpuriousPackets uint64
 	RTTSampled                               bool
 	LargestAckedSent                         time.Duration
+	// Delivered includes late ACKs; AckBytes counts only newly removed flight.
+	DeliveredBytes, CongestionAckPackets, CongestionLostPackets uint64
+	ccSample                                                    congestion.Snapshot
+	ccSampleValid                                               bool
+	ccLargestSent, ccLostSent                                   time.Duration
 }
 
 func emit(f Notify, e Event) {
@@ -261,7 +270,7 @@ func emit(f Notify, e Event) {
 // been decoded using the peer's exponent by the caller. No callback reentry.
 // peerValidated permits resetting PTO backoff on newly ACKed eliciting packets.
 func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, confirmed, peerValidated bool, notify Notify) (Result, error) {
-	out := Result{LargestAckedSent: NoTime}
+	out := Result{LargestAckedSent: NoTime, ccLargestSent: -1, ccLostSent: -1}
 	if sp >= spaceCount || now < 0 || now == NoTime || ackDelay < 0 {
 		return out, ErrState
 	}
@@ -285,6 +294,8 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 	anyEliciting := false
 	largestNew := false
 	rateAcked := false
+	hadLoss := r.congestionLost != 0
+	renoChanged := false
 	for {
 		rg, ok, _ := it.Next()
 		if !ok {
@@ -308,6 +319,9 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 			anyEliciting = anyEliciting || p.AckEliciting
 			if spurious {
 				out.SpuriousPackets++
+				if p.InFlight && !p.PMTUProbe {
+					r.congestionLost--
+				}
 			} else {
 				r.removeFlight(s, p)
 				if p.InFlight {
@@ -318,6 +332,18 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 			if p.InFlight {
 				r.Rate.OnAcked(p.Rate, p.Sent, now, p.Size)
 				rateAcked = true
+				out.DeliveredBytes += p.Size
+				out.CongestionAckPackets++
+				out.ccLargestSent = max(out.ccLargestSent, p.Sent)
+				if !out.ccSampleValid || p.Rate.ID > out.ccSample.ID {
+					out.ccSample = p.Rate
+					out.ccSampleValid = true
+				}
+				if r.controller != nil {
+					// Reno window growth is independent of RTT. Recompute its
+					// pacing once the RTT sample for this ACK is available.
+					renoChanged = r.controller.OnPacketAcked(p.Rate, p.Size, p.Sent, r.pacingRTT()) || renoChanged
+				}
 			}
 			e.state = terminal
 			s.dead++
@@ -340,7 +366,19 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 	if rateAcked {
 		r.Rate.EndACK(r.RTT.Min)
 	}
+	if r.controller != nil {
+		if renoChanged {
+			r.controller.RefreshRenoPacing(r.pacingRTT())
+		}
+		if hadLoss && r.congestionLost == 0 && !r.lossConfirmed {
+			r.controller.OnSpuriousCongestion(r.pacingRTT())
+		}
+	}
+	if r.congestionLost == 0 {
+		r.lossConfirmed = false
+	}
 	r.detect(sp, now, &out, notify)
+	r.feedback(out, now)
 	s.trim()
 	return out, nil
 }
@@ -372,6 +410,12 @@ func (r *Recovery) detect(sp Space, now time.Duration, out *Result, notify Notif
 				if !p.PMTUProbe {
 					out.CongestionLostBytes += p.Size
 					r.Rate.OnLost(p.Size)
+					r.congestionLost++
+					out.CongestionLostPackets++
+					out.ccLostSent = max(out.ccLostSent, p.Sent)
+					if r.controller != nil {
+						r.controller.OnPacketLost(p.Rate, p.Size, r.Flight, now)
+					}
 				}
 			}
 			emit(notify, Event{Lost, sp, p, false})
@@ -384,7 +428,7 @@ func (r *Recovery) detect(sp Space, now time.Duration, out *Result, notify Notif
 // DetectLost handles the time threshold; a PTO event must not call this as a
 // substitute for sending probes. DetectLost never marks unacknowledged tail lost.
 func (r *Recovery) DetectLost(sp Space, now time.Duration, notify Notify) (Result, error) {
-	out := Result{LargestAckedSent: NoTime}
+	out := Result{LargestAckedSent: NoTime, ccLargestSent: -1, ccLostSent: -1}
 	if sp >= spaceCount || now < 0 || now == NoTime {
 		return out, ErrState
 	}
@@ -393,6 +437,7 @@ func (r *Recovery) DetectLost(sp Space, now time.Duration, notify Notify) (Resul
 		return out, ErrState
 	}
 	r.detect(sp, now, &out, notify)
+	r.feedback(out, now)
 	return out, nil
 }
 
@@ -472,6 +517,13 @@ func (r *Recovery) RetireLost(sp Space, cutoff time.Duration, notify Notify) err
 	for i := s.head; i < len(s.entries); i++ {
 		e := &s.entries[i]
 		if e.state == lost && e.lostAt <= cutoff {
+			if e.p.InFlight && !e.p.PMTUProbe {
+				r.congestionLost--
+				r.lossConfirmed = r.congestionLost != 0
+				if r.controller != nil {
+					r.controller.OnLossConfirmed()
+				}
+			}
 			e.state = terminal
 			s.dead++
 			emit(notify, Event{Retired, sp, e.p, false})
@@ -497,6 +549,13 @@ func (r *Recovery) Discard(sp Space, notify Notify) error {
 		}
 		if e.state == pending {
 			r.removeFlight(s, e.p)
+		} else if e.state == lost && e.p.InFlight && !e.p.PMTUProbe {
+			r.congestionLost--
+			// Key discard is not proof of a spurious loss.
+			r.lossConfirmed = r.congestionLost != 0
+			if r.controller != nil {
+				r.controller.OnLossConfirmed()
+			}
 		}
 		emit(notify, Event{Discarded, sp, e.p, false})
 	}

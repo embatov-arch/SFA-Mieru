@@ -103,10 +103,12 @@ func (c *Controller) OnTransmit(now time.Duration, flight uint64) {
 
 // OnPacketAcked is Reno's per-packet callback; other controllers consume the
 // aggregate below. Caller supplies the packet's original sampler snapshot.
-func (c *Controller) OnPacketAcked(p Snapshot, size uint64, sent, rtt time.Duration) {
-	if c.reno != nil {
-		c.reno.OnAck(size, sent, p.AppLimited, rtt)
+func (c *Controller) OnPacketAcked(p Snapshot, size uint64, sent, rtt time.Duration) bool {
+	if c.reno == nil || c.reno.inRecovery(sent) || p.AppLimited {
+		return false
 	}
+	c.reno.OnAck(size, sent, p.AppLimited, rtt)
+	return true
 }
 
 // OnPacketLost follows recovery.Rate.OnLost for non-PMTU in-flight packets.
@@ -169,5 +171,13 @@ func (c *Controller) OnPersistentCongestion(flight uint64, rtt time.Duration) {
 	case BBRAlgorithm:
 		c.bbr.Flight = flight
 		c.bbr.OnPersistentCongestion()
+	}
+}
+
+// RefreshRenoPacing uses the RTT sampled by the current ACK, after its
+// per-packet window updates. Other controllers consume aggregate feedback.
+func (c *Controller) RefreshRenoPacing(rtt time.Duration) {
+	if c.reno != nil {
+		c.reno.pace(rtt)
 	}
 }
