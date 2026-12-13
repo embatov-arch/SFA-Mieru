@@ -20,6 +20,7 @@ type AckTracker struct {
 	count               uint64
 	generation          uint64
 	pending             bool
+	ecn                 [3]uint64
 }
 
 // limit is the number of retained disjoint ranges, not a packet count or rate.
@@ -56,6 +57,9 @@ func (a *AckTracker) Seen(pn uint64) bool {
 
 // Record only after successful authenticated frame processing. No ACK-only loop.
 func (a *AckTracker) Record(pn uint64, now time.Duration, eliciting bool) (bool, error) {
+	return a.RecordECN(pn, now, eliciting, 0)
+}
+func (a *AckTracker) RecordECN(pn uint64, now time.Duration, eliciting bool, ecn uint8) (bool, error) {
 	if pn > wire.MaxVarint || now < 0 || now == NoTime {
 		return false, ErrState
 	}
@@ -83,6 +87,14 @@ func (a *AckTracker) Record(pn uint64, now time.Duration, eliciting bool) (bool,
 		a.ranges = append(a.ranges, wire.AckRange{})
 		copy(a.ranges[i+1:], a.ranges[i:])
 		a.ranges[i] = wire.AckRange{Smallest: pn, Largest: pn}
+	}
+	switch ecn {
+	case 2:
+		a.ecn[0]++
+	case 1:
+		a.ecn[1]++
+	case 3:
+		a.ecn[2]++
 	}
 	if int64(pn) > largest {
 		a.largestAt = now
@@ -142,6 +154,13 @@ func (a *AckTracker) AppendACK(dst []byte, now time.Duration, maxBytes int, forc
 	maxBytes = min(maxBytes, cap(dst)-len(dst))
 	first := a.ranges[0]
 	base := 1 + wire.VarintLen(first.Largest) + wire.VarintLen(delay) + wire.VarintLen(first.Largest-first.Smallest)
+	var ecn *[3]uint64
+	if a.ecn != [3]uint64{} {
+		ecn = &a.ecn
+		for _, v := range a.ecn {
+			base += wire.VarintLen(v)
+		}
+	}
 	n := 1
 	extra := 0
 	if base+1 > maxBytes {
@@ -157,7 +176,7 @@ func (a *AckTracker) AppendACK(dst []byte, now time.Duration, maxBytes int, forc
 		extra += v
 		n++
 	}
-	out, e := wire.AppendAck(dst, delay, a.ranges[:n], nil)
+	out, e := wire.AppendAck(dst, delay, a.ranges[:n], ecn)
 	if e != nil {
 		return dst, AckToken{}, e
 	}

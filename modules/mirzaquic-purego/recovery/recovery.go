@@ -118,6 +118,7 @@ type Packet struct {
 	Size                              uint64
 	AckEliciting, InFlight, PMTUProbe bool
 	// Rate is filled by Recovery.Sent; the caller must not supply a snapshot.
+	ECT0  bool // accepted socket marking, not an extra packet ledger
 	Rate  congestion.Snapshot
 	Frame FrameRef
 }
@@ -170,6 +171,7 @@ type Recovery struct {
 	controller     *congestion.Controller
 	congestionLost uint64
 	lossConfirmed  bool
+	ecn            ecnValidation
 }
 
 func New(initialRTT, maxAckDelay time.Duration, maxUDP uint64) *Recovery {
@@ -234,6 +236,9 @@ func (r *Recovery) Sent(sp Space, p Packet) error {
 		}
 		p.Rate = r.Rate.OnSent(p.Sent, p.Size, r.Flight)
 	}
+	if p.ECT0 && sp == Application {
+		r.ecn.sent++
+	}
 	s.entries = append(s.entries, entry{p: p})
 	if p.AckEliciting {
 		s.eliciting++
@@ -279,6 +284,9 @@ func emit(f Notify, e Event) {
 // been decoded using the peer's exponent by the caller. No callback reentry.
 // peerValidated permits resetting PTO backoff on newly ACKed eliciting packets.
 func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, confirmed, peerValidated bool, notify Notify) (Result, error) {
+	return r.AckECN(sp, a, false, now, ackDelay, confirmed, peerValidated, notify)
+}
+func (r *Recovery) AckECN(sp Space, a wire.AckFrame, hasECN bool, now, ackDelay time.Duration, confirmed, peerValidated bool, notify Notify) (Result, error) {
 	out := Result{LargestAckedSent: NoTime, ccLargestSent: -1, ccLostSent: -1}
 	if sp >= spaceCount || now < 0 || now == NoTime || ackDelay < 0 {
 		return out, ErrState
@@ -301,6 +309,8 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 	it = a.Iterator()
 	j := len(s.entries) - 1
 	anyEliciting := false
+	var newlyECT0 uint64
+	latestECT0 := time.Duration(-1)
 	largestNew := false
 	rateAcked := false
 	hadLoss := r.congestionLost != 0
@@ -321,6 +331,10 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 			}
 			p := e.p
 			spurious := e.state == lost
+			if p.ECT0 {
+				newlyECT0++
+				latestECT0 = max(latestECT0, p.Sent)
+			}
 			if p.Number == a.Largest {
 				largestNew = true
 				out.LargestAckedSent = p.Sent
@@ -359,7 +373,8 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 			emit(notify, Event{Acked, sp, p, spurious})
 		}
 	}
-	if !s.hasAck || a.Largest > s.largestAck {
+	newLargest := !s.hasAck || a.Largest > s.largestAck
+	if newLargest {
 		s.largestAck = a.Largest
 		s.hasAck = true
 	}
@@ -388,6 +403,20 @@ func (r *Recovery) Ack(sp Space, a wire.AckFrame, now, ackDelay time.Duration, c
 	}
 	r.detect(sp, now, &out, notify)
 	r.feedback(out, now)
+	if sp == Application && newLargest && r.ecn.validate(a.ECN, hasECN, newlyECT0) && r.controller != nil {
+		// ECN is congestion, not a lost packet: do not touch flight, retry,
+		// sampler loss or loss counters. Never undo CE as spurious loss.
+		if latestECT0 < 0 && out.LargestAckedSent != NoTime {
+			latestECT0 = out.LargestAckedSent
+		}
+		if latestECT0 >= 0 {
+			r.controller.OnCongestion(latestECT0, now, r.pacingRTT(), r.Flight, 0)
+			r.controller.OnLossConfirmed()
+			if r.congestionLost != 0 {
+				r.lossConfirmed = true
+			}
+		}
+	}
 	s.trim()
 	return out, nil
 }
@@ -412,6 +441,12 @@ func (r *Recovery) detect(sp Space, now time.Duration, out *Result, notify Notif
 		if s.largestAck-p.Number >= th || now >= deadline {
 			r.removeFlight(s, p)
 			e.state = lost
+			if sp == Application && p.ECT0 {
+				r.ecn.lost++
+				if !r.ecn.capable && r.ecn.lost == r.ecn.sent {
+					r.ecn.failed = true
+				}
+			}
 			e.lostAt = now
 			out.LostPackets++
 			if p.InFlight {

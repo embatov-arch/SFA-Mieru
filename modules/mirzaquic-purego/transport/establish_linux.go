@@ -56,6 +56,7 @@ type EstablishSettings struct {
 	CryptoBudget, TXBudget, RXBudget *stream.Budget
 	Callbacks                        SessionCallbacks
 	GSO, GRO                         bool
+	DisableECN                       bool // disable outgoing ECN validation; reception remains supported
 }
 type HandshakeInfo struct {
 	LocalCID, RemoteCID, OriginalDestinationCID    []byte
@@ -151,6 +152,7 @@ func (h *establishing) init(ctx context.Context, b *netbatch.Batch, local, origi
 	if err != nil {
 		return err
 	}
+	e.rec.EnableECN(b.ECNEnabled() && !h.cfg.DisableECN)
 	r, err := NewReceiver(e, ReceiveSettings{LocalCID: h.local, InitialCID: h.original, Server: h.server, AckRanges: h.cfg.AckRanges, AckDelay: ms(numeric(h.params, handshake.MaxAckDelay)), AckExponent: uint8(numeric(h.params, handshake.AckDelayExponent)), PeerAckExponent: 3, MaxDatagramFrameSize: numeric(h.params, handshake.MaxDatagramFrameSize)})
 	if err != nil {
 		return err
@@ -297,7 +299,7 @@ func (h *establishing) receive(ctx context.Context, b *netbatch.Batch, now time.
 			h.amp.receive(uint64(len(p.Data)))
 		}
 		if h.q != nil {
-			n, e := h.s.r.Datagram(p.Data, now, true, true, h.s.Notify, h.q.Handle)
+			n, e := h.s.r.datagramECN(p.Data, p.ECN, now, true, true, h.s.Notify, h.q.Handle)
 			if n > 0 {
 				h.q.lastActivity = now
 				h.q.sentSinceReceive = false
@@ -305,7 +307,7 @@ func (h *establishing) receive(ctx context.Context, b *netbatch.Batch, now time.
 			fatal = e
 			return
 		}
-		n, e := h.s.r.Datagram(p.Data, now, false, h.validated, h.s.Notify, h.handle)
+		n, e := h.s.r.datagramECN(p.Data, p.ECN, now, false, h.validated, h.s.Notify, h.handle)
 		if e != nil {
 			fatal = e
 			return
@@ -468,6 +470,7 @@ func Establish(ctx context.Context, socket *net.UDPConn, peer netip.AddrPort, c 
 	if e != nil {
 		return nil, info, e
 	}
+	b.EnableECN() // optional kernel capability; Not-ECT fallback
 	if c.MTU > basePayload {
 		if e = b.EnablePMTU(); e != nil {
 			return nil, info, e

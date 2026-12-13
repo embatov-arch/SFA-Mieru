@@ -34,22 +34,26 @@ type sockaddr [28]byte
 type Packet struct {
 	Data []byte
 	Peer netip.AddrPort
+	ECN  uint8 // IP ECN bits: 0 Not-ECT, 1 ECT(1), 2 ECT(0), 3 CE
 }
 type Counters struct{ SendCalls, ReceiveCalls, SentPackets, ReceivedPackets, GSOMessages, GSOPackets, GROPackets, GSOFallbacks uint64 }
 type Batch struct {
-	raw    syscall.RawConn
-	gso    bool
-	stats  Counters
-	tx     [BatchSize]message
-	txiov  [BatchSize]syscall.Iovec
-	txaddr [BatchSize]sockaddr
-	txctrl [BatchSize][24]byte
-	ends   [BatchSize]int
-	rx     [BatchSize]message
-	rxiov  [BatchSize]syscall.Iovec
-	rxaddr [BatchSize]sockaddr
-	rxctrl [BatchSize][64]byte
-	rxbuf  []byte
+	raw         syscall.RawConn
+	gso         bool
+	ecn         bool
+	connectedV4 bool
+	tos4, tos6  uint8
+	stats       Counters
+	tx          [BatchSize]message
+	txiov       [BatchSize]syscall.Iovec
+	txaddr      [BatchSize]sockaddr
+	txctrl      [BatchSize][48]byte
+	ends        [BatchSize]int
+	rx          [BatchSize]message
+	rxiov       [BatchSize]syscall.Iovec
+	rxaddr      [BatchSize]sockaddr
+	rxctrl      [BatchSize][64]byte
+	rxbuf       []byte
 }
 
 // New preserves the caller's socket (including bind, mark and Android protection).
@@ -123,7 +127,7 @@ func (b *Batch) plan(p []Packet) (int, error) {
 		}
 		i++
 		if b.gso {
-			for i < len(p) && i-start < BatchSize && len(p[i].Data) == size && p[i].Peer == p[start].Peer && (i-start+1)*size <= maxPayload {
+			for i < len(p) && i-start < BatchSize && len(p[i].Data) == size && p[i].Peer == p[start].Peer && p[i].ECN == p[start].ECN && (i-start+1)*size <= maxPayload {
 				i++
 			}
 		}
@@ -139,16 +143,30 @@ func (b *Batch) plan(p []Packet) (int, error) {
 			h.Name = &b.txaddr[m][0]
 			h.Namelen = n
 		}
+		c := &b.txctrl[m]
+		var used int
 		if i-start > 1 {
-			c := &b.txctrl[m]
-			*c = [24]byte{}
-			ch := (*syscall.Cmsghdr)(unsafe.Pointer(&c[0]))
-			ch.Len = uint64(syscall.CmsgLen(2))
-			ch.Level = syscall.IPPROTO_UDP
-			ch.Type = udpSegment
-			binary.NativeEndian.PutUint16(c[syscall.CmsgLen(0):], uint16(size))
+			used = appendControl(c[:], 0, syscall.IPPROTO_UDP, udpSegment, 2, uint32(size))
+		}
+		if p[start].ECN > 3 || (!b.ecn && p[start].ECN != 0) {
+			return 0, errors.New("invalid UDP ECN marking")
+		}
+		if b.ecn {
+			v4 := b.connectedV4
+			if p[start].Peer.IsValid() {
+				v4 = p[start].Peer.Addr().Is4()
+			}
+			level, typ, tos := syscall.IPPROTO_IPV6, syscall.IPV6_TCLASS, b.tos6
+			if v4 {
+				level, typ, tos = syscall.IPPROTO_IP, syscall.IP_TOS, b.tos4
+			}
+			if tos&3 != p[start].ECN {
+				used = appendControl(c[:], used, level, typ, 4, uint32(tos&0xfc|p[start].ECN))
+			}
+		}
+		if used != 0 {
 			h.Control = &c[0]
-			h.Controllen = uint64(syscall.CmsgSpace(2))
+			h.Controllen = uint64(used)
 		}
 		b.tx[m] = message{Header: h}
 		b.ends[m] = i
@@ -253,6 +271,7 @@ func (b *Batch) TryReceive(consume func(Packet)) (int, error) {
 			return total, e
 		}
 		seg := n
+		var ecn uint8
 		// Parse the small control buffer directly; no per-packet slice allocation.
 		ctrl := b.rxctrl[i][:int(h.Controllen)]
 		for len(ctrl) >= syscall.CmsgLen(0) {
@@ -270,6 +289,12 @@ func (b *Batch) TryReceive(consume func(Packet)) (int, error) {
 					return total, errors.New("invalid GRO size")
 				}
 			}
+			if ch.Level == syscall.IPPROTO_IP && ch.Type == syscall.IP_TOS && l >= syscall.CmsgLen(1) {
+				ecn = ctrl[syscall.CmsgLen(0)] & 3
+			}
+			if ch.Level == syscall.IPPROTO_IPV6 && ch.Type == syscall.IPV6_TCLASS && l >= syscall.CmsgLen(4) {
+				ecn = uint8(binary.NativeEndian.Uint32(ctrl[syscall.CmsgLen(0):])) & 3
+			}
 			step := syscall.CmsgSpace(l - syscall.CmsgLen(0))
 			if step > len(ctrl) {
 				break
@@ -282,7 +307,7 @@ func (b *Batch) TryReceive(consume func(Packet)) (int, error) {
 			if end > n {
 				end = n
 			}
-			consume(Packet{Data: data[off:end:end], Peer: peer})
+			consume(Packet{Data: data[off:end:end], Peer: peer, ECN: ecn})
 			total++
 			b.stats.ReceivedPackets++
 			if seg < n {

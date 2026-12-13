@@ -158,6 +158,9 @@ func ackDelay(v uint64, exp uint8) time.Duration {
 // packets latch a fatal error for the connection owner to close. No automatic
 // path validation, Retry, 0-RTT or version negotiation yet.
 func (r *Receiver) Datagram(data []byte, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler) (int, error) {
+	return r.datagramECN(data, 0, now, confirmed, validated, notify, handle)
+}
+func (r *Receiver) datagramECN(data []byte, ecn uint8, now time.Duration, confirmed, validated bool, notify recovery.Notify, handle FrameHandler) (int, error) {
 	if r.failed != nil {
 		return 0, r.failed
 	}
@@ -262,7 +265,7 @@ func (r *Receiver) Datagram(data []byte, now time.Duration, confirmed, validated
 			p = p[n:]
 			switch {
 			case f.Type == wire.FrameAck || f.Type == wire.FrameAckECN:
-				_, e = r.engine.Ack(sp, f.Ack, now, ackDelay(f.Ack.Delay, r.peerExponent), confirmed, validated, notify)
+				_, e = r.engine.rec.AckECN(sp, f.Ack, f.Type == wire.FrameAckECN, now, ackDelay(f.Ack.Delay, r.peerExponent), confirmed, validated, notify)
 				if e == nil && phases != nil {
 					e = phases.AckReceived(f.Ack.Largest, gen, now, r.keyRetention())
 				}
@@ -276,7 +279,7 @@ func (r *Receiver) Datagram(data []byte, now time.Duration, confirmed, validated
 				return count, e
 			}
 		}
-		if _, e = a.Record(pn, now, eliciting); e != nil {
+		if _, e = a.RecordECN(pn, now, eliciting, ecn); e != nil {
 			r.failed = e
 			return count, e
 		}
@@ -300,7 +303,7 @@ func (r *Receiver) Receive(now time.Duration, confirmed, validated bool, acceptP
 		if fatal != nil || !acceptPeer(p) {
 			return
 		}
-		n, e := r.Datagram(p.Data, now, confirmed, validated, notify, handle)
+		n, e := r.datagramECN(p.Data, p.ECN, now, confirmed, validated, notify, handle)
 		count += n
 		fatal = e
 	})

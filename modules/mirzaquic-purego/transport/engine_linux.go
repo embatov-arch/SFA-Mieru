@@ -121,6 +121,7 @@ func (e *Engine) send(now time.Duration, packets []Datagram, probe bool) (SendRe
 	var next [3]uint64
 	var known [3]bool
 	var bytes, wireBytes uint64
+	var marked uint64
 	n := 0
 	defer clear(e.tx[:])
 	// Check pacing only on in-flight traffic. ACK-only packets bypass it.
@@ -175,6 +176,13 @@ func (e *Engine) send(now time.Duration, packets []Datagram, probe bool) (SendRe
 		wireBytes += p.Size
 		next[sp]++
 		e.tx[n] = d.UDP
+		// The native session tests ECT(0) on ordinary application packets.
+		// Neither PMTU nor PTO probes nor ACK-only packets are marked.
+		e.tx[n].ECN = 0
+		if sp == recovery.Application && p.AckEliciting && !p.PMTUProbe && !probe && e.rec.MarkECT0(marked) {
+			e.tx[n].ECN = 2
+			marked++
+		}
 		n++
 	}
 	if n == 0 {
@@ -193,6 +201,7 @@ func (e *Engine) send(now time.Duration, packets []Datagram, probe bool) (SendRe
 		p := d.Meta
 		p.Size = uint64(len(d.UDP.Data))
 		p.Sent = now
+		p.ECT0 = e.tx[i].ECN == 2
 		if e.amp != nil {
 			e.amp.sent += p.Size
 		}
