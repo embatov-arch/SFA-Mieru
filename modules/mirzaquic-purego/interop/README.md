@@ -97,3 +97,15 @@ The paired CI job alternates baseline and candidate binaries on one runner for
 100/300/500/700/1000 Mbps at GOMAXPROCS 1/2, two repeats. CPU includes both peers
 and the generator. The job reports real loss and shortfall, not an arbitrary
 performance PASS threshold. Existing functional and paced jobs remain enabled.
+
+### Fixed-rate batch diagnostics
+`run-batch-diag.sh` compares the original continuous virtual source with a
+source that publishes newly due traffic at 1 ms slot boundaries. Both keep
+real-time 2 ms expiry, identical congestion control and receiver accounting.
+The final partial slot can contribute a small source shortfall (up to 1 ms
+of offered traffic, 0.02% of the five-second interval). No production pacing
+policy is changed. Existing socket counters include the short handshake and
+shutdown; application batch histograms count the measured source only.
+Results distinguish actual accepted application batches, GSO grouping,
+GRO, syscall frequency and congestion/pacing rejection. Both variants run
+on one runner with GOMAXPROCS=1 and 2, rates 100–1000 Mbps, two repeats.

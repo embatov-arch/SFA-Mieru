@@ -107,19 +107,23 @@ func (r *rateReceiver) receive(b []byte, elapsed time.Duration) {
 }
 
 type rateTrial struct {
-	t           *testing.T
-	ctx         context.Context
-	cancel      context.CancelFunc
-	wg          sync.WaitGroup
-	stopOnce    sync.Once
-	shutdown    func()
-	mirzaLoops  []*transport.Loop
-	begin, done chan struct{}
-	faults      chan error
-	start       time.Time
-	senderDone  time.Duration
-	cursor      rateCursor
-	rx          rateReceiver
+	t                           *testing.T
+	ctx                         context.Context
+	cancel                      context.CancelFunc
+	wg                          sync.WaitGroup
+	stopOnce                    sync.Once
+	shutdown                    func()
+	mirzaLoops                  []*transport.Loop
+	batchDiag, slotMode         bool
+	attempts, offered, accepted uint64
+	histogram                   [65]uint64
+	blocks                      [6]uint64
+	begin, done                 chan struct{}
+	faults                      chan error
+	start                       time.Time
+	senderDone                  time.Duration
+	cursor                      rateCursor
+	rx                          rateReceiver
 }
 
 func newRateTrial(t *testing.T, rate int) *rateTrial {
@@ -208,7 +212,15 @@ func (p *rateTrial) mirza() {
 			p.finishSender()
 			return false, transport.SendResult{}, nil
 		}
-		count := p.cursor.plan(elapsed)
+		offer := elapsed
+		if p.slotMode {
+			// Publish new source traffic only at the existing 1 ms cadence.
+			// An ACK can retry an eligible suffix, not create new traffic.
+			// Expiration still uses real elapsed time (same 2 ms limit).
+			p.cursor.next = max(p.cursor.next, p.cursor.due(elapsed-rateBurst))
+			offer = elapsed / rateTick * rateTick
+		}
+		count := p.cursor.plan(offer)
 		if count == 0 {
 			return false, transport.SendResult{}, nil
 		}
@@ -216,10 +228,23 @@ func (p *rateTrial) mirza() {
 			binary.LittleEndian.PutUint32(batch[i], uint32(p.cursor.next+i))
 		}
 		out, e := q.SendDatagrams(n, batch[:count])
+		if p.batchDiag {
+			p.attempts++
+			p.offered += uint64(count)
+			if out.Accepted < 0 || out.Accepted > count {
+				t.Errorf("invalid accepted prefix %d/%d", out.Accepted, count)
+			} else {
+				p.accepted += uint64(out.Accepted)
+				p.histogram[out.Accepted]++
+			}
+			if int(out.Blocked) < len(p.blocks) {
+				p.blocks[out.Blocked]++
+			}
+		}
 		p.cursor.accept(out.Accepted, time.Since(p.start))
 		// Only an eligible suffix stays pending. The next application tick wakes
 		// the existing loop; no new transport timer or packet queue is installed.
-		return p.cursor.next < p.cursor.due(elapsed), out, e
+		return p.cursor.next < p.cursor.due(offer), out, e
 	}}
 	h, e := cl.Dial(ss.LocalAddr().(*net.UDPAddr).AddrPort(), perfSettings(t, cc), hooks, func(_ transport.HandshakeInfo, _ *transport.SharedSession) error { connected <- struct{}{}; return nil })
 	if e != nil {
@@ -334,6 +359,11 @@ func TestPacedDatagram(t *testing.T) {
 		t.Fatal("invalid paced case")
 	}
 	p := newRateTrial(t, rate)
+	p.batchDiag = os.Getenv("MQ_BATCH_DIAG") == "1"
+	p.slotMode = os.Getenv("MQ_OFFER_MODE") == "slot"
+	if p.slotMode && engine != "mirza" {
+		t.Fatal("slot mode is Mirza-only")
+	}
 	defer p.stop()
 	if engine == "mirza" {
 		p.mirza()
@@ -376,12 +406,34 @@ func TestPacedDatagram(t *testing.T) {
 			side = "server"
 		}
 		s := l.Stats() // owner has joined; no concurrent reads
+		if p.batchDiag {
+			b, ok := l.SharedBatchStats()
+			if !ok {
+				t.Fatal("expected shared UDP batch")
+			}
+			t.Logf("MQBATCH side=%s send_calls=%d recv_calls=%d tx_packets=%d rx_packets=%d gso_messages=%d gso_packets=%d gro_packets=%d gso_fallbacks=%d", side, b.SendCalls, b.ReceiveCalls, b.SentPackets, b.ReceivedPackets, b.GSOMessages, b.GSOPackets, b.GROPackets, b.GSOFallbacks)
+		}
 		t.Logf("MQLOOP side=%s waits=%d immediate=%d read=%d write=%d app=%d timer=%d arms=%d iterations=%d", side, s.Waits, s.ImmediateWaits, s.ReadReady, s.WriteReady, s.AppWake, s.TimerWake, s.TimerArms, s.Iterations)
 	}
 	select {
 	case e := <-p.faults:
 		t.Fatal(e)
 	default:
+	}
+	if p.batchDiag {
+		mode := "continuous"
+		if p.slotMode {
+			mode = "slot"
+		}
+		var multi uint64
+		for _, n := range p.histogram[2:] {
+			multi += n
+		}
+		t.Logf("MQOFFER mode=%s attempts=%d offered=%d accepted=%d zero=%d single=%d multi=%d cwnd=%d pacing=%d quantum=%d socket=%d amp=%d", mode, p.attempts, p.offered, p.accepted, p.histogram[0], p.histogram[1], multi, p.blocks[transport.CongestionWindow], p.blocks[transport.PacingDeadline], p.blocks[transport.BatchQuantum], p.blocks[transport.SocketBackpressure], p.blocks[transport.AmplificationBlocked])
+		t.Logf("MQHIST accepted_batch_counts=%v", p.histogram)
+		if p.accepted != uint64(p.cursor.submitted) {
+			t.Fatal("batch accounting mismatch")
+		}
 	}
 	c, r := p.cursor, p.rx
 	if c.submitted > c.total || r.received > c.submitted || r.ontime > r.received || r.invalid != 0 || r.duplicates != 0 {

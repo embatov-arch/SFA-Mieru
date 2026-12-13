@@ -69,6 +69,16 @@ func NewSharedLoop(socket *net.UDPConn, cidLen int, gso, gro, pmtu bool, now fun
 	return l, b, nil
 }
 
+// SharedBatchStats returns the existing socket counters. Like Stats, this
+// must only be read by the owner or after Run has returned. No new counters
+// or synchronization are added to the packet path.
+func (l *Loop) SharedBatchStats() (netbatch.Counters, bool) {
+	if l.shared == nil {
+		return netbatch.Counters{}, false
+	}
+	return l.shared.batch.Stats(), true
+}
+
 // SharedSession is a lifetime/wakeup handle, not another transport owner.
 // Close is asynchronous: Closed is invoked after owner-side disposal.
 type SharedSession struct {
