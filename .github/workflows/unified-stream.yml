@@ -1,0 +1,55 @@
+name: MirzaQUIC shared STREAM owner smoke
+on:
+  push:
+    branches: [mirzaquic-unified-transport-7debde9]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          path: sing-box
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: true
+          cache-dependency-path: sing-box/go.sum
+      - name: Install only missing smoke tools
+        run: |
+          if ! command -v iperf3 >/dev/null; then
+            sudo apt-get install -y iperf3
+          fi
+      - name: Build changed kernel once
+        run: bash ci/unified-stream-build.sh
+      - name: Fail-fast TCP and UDP smoke
+        run: sudo env -u GOMAXPROCS PATH="$PATH" python3 ci/unified-stream-smoke.py
+      - name: Preserve diagnostics
+        if: always()
+        run: |
+          if [ -d bench-results ]; then
+            sudo chown -R "$(id -u):$(id -g)" bench-results
+            find bench-results -name '*.log' -type f -print -exec tail -n 25 {} \;
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mirza-unified-stream-smoke
+          path: |
+            dist/sing-box-trace
+            dist/mirza-build-info.txt
+            bench-results/**/*.json
+            bench-results/**/*.log
+          if-no-files-found: warn
+          retention-days: 7
