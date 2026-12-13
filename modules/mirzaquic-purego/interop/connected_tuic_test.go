@@ -6,7 +6,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
-	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -15,7 +14,7 @@ import (
 
 	quic "github.com/quic-go/quic-go"
 	"mirzaquic/purego/transport"
-	"mirzaquic/purego/tuicwire"
+	"mirzaquic/purego/tuicbridge"
 )
 
 // Test the actual TUIC v5 authentication bytes used by the existing outbound,
@@ -74,19 +73,23 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 		default:
 		}
 	}
-	var backing [count][1100]byte
-	var batch [count]transport.DatagramParts
-	var headers [count][tuicwire.MaxPacketHeader]byte
-	addr := []byte{1, 127, 0, 0, 1, 0, 53}
-	for i := range batch {
-		binary.BigEndian.PutUint32(backing[i][:], uint32(i))
-		header, e := tuicwire.Header(headers[i][:0], 42, uint16(i), 1, 0, addr, len(backing[i]))
-		if e != nil {
-			t.Fatal(e)
-		}
-		batch[i] = transport.DatagramParts{Header: header, Payload: backing[i][:]}
+	var backing [count][3000]byte
+	var batch [count]tuicbridge.Packet
+	var scratch tuicbridge.Batch
+	var cursor tuicbridge.Cursor
+	addresses := [][]byte{
+		{1, 127, 0, 0, 1, 0, 53},
+		{2, 0x20, 1, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 53},
+		{0, 3, 'a', 'b', 'c', 0, 53},
 	}
-	suffix := batch[:]
+	lengths := [...]int{0, 37, 1100, 3000}
+	for i := range batch {
+		data := backing[i][:lengths[i%len(lengths)]]
+		for j := range data {
+			data[j] = byte(i*11 + j)
+		}
+		batch[i] = tuicbridge.Packet{Association: uint16(42 + i%2), Sequence: uint16(i), Address: addresses[i%len(addresses)], Payload: data}
+	}
 	authenticated, enabled, sentAuth := false, false, false
 	hooks := transport.LoopHooks{
 		Closed: func(e error) {
@@ -115,15 +118,11 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 				enabled = true
 			default:
 			}
-			if !enabled || len(suffix) == 0 {
+			if !enabled || cursor.Done(batch[:]) {
 				return false, transport.SendResult{}, nil
 			}
-			if q.MaxDatagramSize() < 1117 {
-				return false, transport.SendResult{}, errors.New("insufficient negotiated DATAGRAM capacity")
-			}
-			out, e := q.SendDatagramParts(at, suffix)
-			suffix = suffix[out.Accepted:]
-			return len(suffix) > 0, out, e
+			out, e := scratch.Send(q, at, batch[:], &cursor)
+			return !cursor.Done(batch[:]), out, e
 		},
 	}
 	h, err := l.Dial(peer.AddrPort(), cfg, hooks, func(info transport.HandshakeInfo, _ *transport.SharedSession) error {
@@ -195,26 +194,58 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 	if err = h.Wake(); err != nil {
 		t.Fatal(err)
 	}
-	var seen [count]bool
-	for i := 0; i < count; i++ {
+	// Independent receiver; verify the TUIC wire bytes and reconstruct
+	// mixed packets, including empty UDP and multi-fragment payloads.
+	var pieces [count][][]byte
+	var seen [count][]bool
+	var arrived [count]int
+	completed, fragments := 0, 0
+	for completed < count {
 		b, e := c.ReceiveDatagram(ctx)
 		if e != nil {
 			t.Fatal(e)
 		}
-		if len(b) != 1117 {
-			t.Fatal("DATAGRAM size", len(b))
+		if len(b) < 11 || b[0] != 5 || b[1] != 2 {
+			t.Fatal("bad TUIC header")
 		}
-		// Independent expected bytes: do not validate the writer with its own parser.
-		seq := binary.BigEndian.Uint32(b[17:])
-		if seq >= count || seen[seq] {
-			t.Fatal("DATAGRAM sequence", seq)
+		seq := int(binary.BigEndian.Uint16(b[4:6]))
+		if seq >= count || binary.BigEndian.Uint16(b[2:4]) != batch[seq].Association {
+			t.Fatal("association or sequence", seq)
 		}
-		expected := []byte{5, 2, 0, 42, 0, byte(seq), 1, 0, 4, 76, 1, 127, 0, 0, 1, 0, 53}
-		if !bytes.Equal(b[:17], expected) || !bytes.Equal(b[17:], backing[seq][:]) {
-			t.Fatal("TUIC header or payload mismatch", seq)
+		total, index := int(b[6]), int(b[7])
+		if total < 1 || index >= total {
+			t.Fatal("bad fragment numbering")
 		}
-		seen[seq] = true
+		if len(batch[seq].Payload) == 3000 && total < 2 {
+			t.Fatal("fragmentation not exercised")
+		}
+		addr := batch[seq].Address
+		if index != 0 {
+			addr = []byte{0xff}
+		}
+		off := 10 + len(addr)
+		if len(b) < off || !bytes.Equal(b[10:off], addr) || int(binary.BigEndian.Uint16(b[8:10])) != len(b)-off {
+			t.Fatal("bad address or length", seq, index)
+		}
+		if pieces[seq] == nil {
+			pieces[seq] = make([][]byte, total)
+			seen[seq] = make([]bool, total)
+		}
+		if len(pieces[seq]) != total || seen[seq][index] {
+			t.Fatal("duplicate or inconsistent fragment", seq, index)
+		}
+		pieces[seq][index] = bytes.Clone(b[off:])
+		seen[seq][index] = true
+		arrived[seq]++
+		fragments++
+		if arrived[seq] == total {
+			if !bytes.Equal(bytes.Join(pieces[seq], nil), batch[seq].Payload) {
+				t.Fatal("payload mismatch", seq)
+			}
+			completed++
+		}
 	}
+	t.Logf("TUIC mixed UDP batch PASS packets=%d fragments=%d", completed, fragments)
 	reply := []byte("external reply")
 	if err = c.SendDatagram(reply); err != nil {
 		t.Fatal(err)

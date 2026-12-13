@@ -129,3 +129,14 @@ fragment size plan. It does not own application queues or reassembly.
 The connected external QUIC gate now checks actual TUIC packet command bytes
 against an independent expected layout. This is a prerequisite for the actual
 sing-box adapter; the legacy outbound, TUN path and APK are not changed here.
+
+### Stage 21B2: application-owned TUIC batch cursor
+`tuicbridge.Batch` packetizes mixed UDP payloads and association IDs into up to
+64 borrowed header/payload descriptors per submission to the existing session.
+`Cursor` records only the accepted prefix and a frozen fragmentation plan;
+zero acceptance leaves it unchanged. The caller retains the original batch,
+including any unsent suffix. A path-limit shrink during a fragmented packet
+is reported explicitly; the caller can discard that packet without replaying
+accepted fragments. No new queue, timer, worker or socket. The connected QUIC
+interop test verifies mixed sizes, IPv4/IPv6/domain addresses, empty payloads
+and fragmented datagrams. The legacy sing-box adapter is not yet switched.
