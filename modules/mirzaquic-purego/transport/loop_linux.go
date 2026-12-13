@@ -32,6 +32,7 @@ type Loop struct {
 	// never held around packet IO, callbacks, deadlines or epoll_wait.
 	life              sync.Mutex
 	started, finished bool
+	ownsUnrunSession  bool
 	stopping          atomic.Bool
 }
 
@@ -69,7 +70,16 @@ func NewLoop(socket *net.UDPConn, q *Session, now func() time.Duration) (*Loop, 
 	if socket == nil || q == nil || q.closed != nil || now == nil {
 		return nil, recovery.ErrState
 	}
-	l := &Loop{q: q, socket: socket, now: now, ep: -1, wake: -1, timer: -1, fd: -1, armedAt: recovery.NoTime}
+	l, err := newReadiness(socket, now)
+	if err != nil {
+		return nil, err
+	}
+	l.q = q
+	return l, nil
+}
+
+func newReadiness(socket *net.UDPConn, now func() time.Duration) (*Loop, error) {
+	l := &Loop{socket: socket, now: now, ep: -1, wake: -1, timer: -1, fd: -1, armedAt: recovery.NoTime}
 	success := false
 	defer func() {
 		if !success {
@@ -154,6 +164,9 @@ func (l *Loop) Close() error {
 	l.stopping.Store(true)
 	if l.started {
 		return l.signalLocked()
+	}
+	if l.ownsUnrunSession && l.q != nil {
+		l.q.Close(nil)
 	}
 	l.closeFDs()
 	l.finished = true
@@ -248,7 +261,6 @@ func (l *Loop) Run(ctx context.Context, h LoopHooks) (err error) {
 		l.finished = true
 		l.life.Unlock()
 	}()
-	var events [3]syscall.EpollEvent
 	readable, blocked := false, false
 	for {
 		if e := ctx.Err(); e != nil {
@@ -315,58 +327,73 @@ func (l *Loop) Run(ctx context.Context, h LoopHooks) (err error) {
 				at = min(at, now)
 			}
 		}
-		if e := l.setWritable(blocked); e != nil {
+		rd, wr, e := l.wait(at, now, blocked)
+		if e != nil {
 			return e
 		}
-		if e := l.arm(at, now); e != nil {
-			return e
+		readable = rd
+		if wr {
+			blocked = false
 		}
-		timeout := -1
-		if at <= now {
-			timeout = 0
-			l.stats.ImmediateWaits++
+
+	}
+}
+
+// wait is shared by the handshake and established-session phases.
+func (l *Loop) wait(at, now time.Duration, blocked bool) (readable, writable bool, err error) {
+	var events [3]syscall.EpollEvent
+	if e := l.setWritable(blocked); e != nil {
+		return false, false, e
+	}
+	if e := l.arm(at, now); e != nil {
+		return false, false, e
+	}
+	timeout := -1
+	if at <= now {
+		timeout = 0
+		l.stats.ImmediateWaits++
+	}
+	var n int
+	for {
+		l.stats.Waits++
+		var e error
+		n, e = syscall.EpollWait(l.ep, events[:], timeout)
+		// Go runtime signals can interrupt a blocking syscall. Restart the
+		// same wait; they are not application or transport events.
+		if e == syscall.EINTR {
+			continue
 		}
-		var n int
-		for {
-			l.stats.Waits++
-			var e error
-			n, e = syscall.EpollWait(l.ep, events[:], timeout)
-			// Go runtime signals can interrupt a blocking syscall. Restart the
-			// same wait; they are not application or transport events.
-			if e == syscall.EINTR {
-				continue
-			}
-			if e != nil {
-				return e
-			}
-			break
+		if e != nil {
+			return false, false, e
 		}
-		for _, ev := range events[:n] {
-			switch int(ev.Fd) {
-			case l.fd:
-				if ev.Events&syscall.EPOLLHUP != 0 {
-					return errors.New("UDP socket hung up")
-				}
-				if ev.Events&(syscall.EPOLLIN|syscall.EPOLLERR) != 0 {
-					readable = true
-					l.stats.ReadReady++
-				}
-				if ev.Events&(syscall.EPOLLOUT|syscall.EPOLLERR) != 0 && blocked {
-					blocked = false
-					l.stats.WriteReady++
-				}
-			case l.wake:
-				if e := drainCounter(l.wake); e != nil {
-					return e
-				}
-				l.stats.AppWake++
-			case l.timer:
-				if e := drainCounter(l.timer); e != nil {
-					return e
-				}
-				l.armedAt = recovery.NoTime
-				l.stats.TimerWake++
+		break
+	}
+	for _, ev := range events[:n] {
+		switch int(ev.Fd) {
+		case l.fd:
+			if ev.Events&syscall.EPOLLHUP != 0 {
+				return false, false, errors.New("UDP socket hung up")
 			}
+			if ev.Events&(syscall.EPOLLIN|syscall.EPOLLERR) != 0 {
+				readable = true
+				l.stats.ReadReady++
+			}
+			if ev.Events&(syscall.EPOLLOUT|syscall.EPOLLERR) != 0 && blocked {
+				writable = true
+				l.stats.WriteReady++
+			}
+		case l.wake:
+			if e := drainCounter(l.wake); e != nil {
+				return false, false, e
+			}
+			l.stats.AppWake++
+		case l.timer:
+			if e := drainCounter(l.timer); e != nil {
+				return false, false, e
+			}
+			l.armedAt = recovery.NoTime
+			l.stats.TimerWake++
 		}
 	}
+	return readable, writable, nil
 }

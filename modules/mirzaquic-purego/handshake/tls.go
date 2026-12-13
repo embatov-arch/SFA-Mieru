@@ -133,6 +133,27 @@ func (d *Driver) drain() error {
 		}
 	}
 }
+
+// BindPeerInitialSource is called after packet-layer authentication of the
+// first server Initial, before delivering its CRYPTO bytes to TLS.
+// A QUIC Initial is protected with publicly derivable keys; peer identity is
+// established later by TLS certificate verification, not by Initial AEAD.
+func (d *Driver) BindPeerInitialSource(cid []byte) error {
+	if d.server || d.peer != nil || d.done || d.ids.InitialSource != nil || len(cid) > 20 {
+		return wire.ErrInvalid
+	}
+	d.ids.InitialSource = append([]byte{}, cid...)
+	return nil
+}
+
+// DiscardLevel releases the TLS driver's packet keys and CRYPTO gap storage.
+// TLS itself retains its internal handshake state until Close.
+func (d *Driver) DiscardLevel(l tls.QUICEncryptionLevel) {
+	if l == tls.QUICEncryptionLevelInitial || l == tls.QUICEncryptionLevelHandshake {
+		d.read[int(l)], d.write[int(l)] = nil, nil
+		d.rx[int(l)] = CryptoRX{}
+	}
+}
 func (d *Driver) Done() bool { return d.done && d.failed == nil }
 func (d *Driver) ReadKeys(l tls.QUICEncryptionLevel) *wire.Keys {
 	if !validLevel(l) {

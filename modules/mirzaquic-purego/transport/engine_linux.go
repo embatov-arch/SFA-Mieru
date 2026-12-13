@@ -26,6 +26,7 @@ type Engine struct {
 	io            IO
 	rec           *recovery.Recovery
 	pacer         congestion.Pacer
+	amp           *amplification
 	lastEliciting time.Duration
 	elicitingSent uint64
 	// Scratch descriptors only; no payload storage or second packet ledger.
@@ -79,6 +80,7 @@ const (
 	PacingDeadline
 	BatchQuantum
 	SocketBackpressure
+	AmplificationBlocked
 )
 
 type SendResult struct {
@@ -118,7 +120,7 @@ func (e *Engine) send(now time.Duration, packets []Datagram, probe bool) (SendRe
 	flight := e.rec.Flight
 	var next [3]uint64
 	var known [3]bool
-	var bytes uint64
+	var bytes, wireBytes uint64
 	n := 0
 	defer clear(e.tx[:])
 	// Check pacing only on in-flight traffic. ACK-only packets bypass it.
@@ -143,6 +145,10 @@ func (e *Engine) send(now time.Duration, packets []Datagram, probe bool) (SendRe
 		if err := e.rec.ValidateSend(sp, p, next[sp], flight); err != nil {
 			return SendResult{}, err
 		}
+		if e.amp != nil && !e.amp.permits(wireBytes, p.Size) {
+			result.Blocked = AmplificationBlocked
+			break
+		}
 		if p.InFlight && !probe {
 			if p.Size > c.Available(flight) {
 				c.MarkCWNDLimited()
@@ -166,6 +172,7 @@ func (e *Engine) send(now time.Duration, packets []Datagram, probe bool) (SendRe
 			flight += p.Size
 			bytes += p.Size
 		}
+		wireBytes += p.Size
 		next[sp]++
 		e.tx[n] = d.UDP
 		n++
@@ -186,6 +193,9 @@ func (e *Engine) send(now time.Duration, packets []Datagram, probe bool) (SendRe
 		p := d.Meta
 		p.Size = uint64(len(d.UDP.Data))
 		p.Sent = now
+		if e.amp != nil {
+			e.amp.sent += p.Size
+		}
 		if commitErr := e.rec.Sent(d.Space, p); commitErr != nil {
 			return SendResult{Accepted: i}, commitErr
 		} // prevalidated

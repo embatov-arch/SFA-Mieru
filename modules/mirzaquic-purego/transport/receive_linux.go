@@ -26,6 +26,8 @@ type Receiver struct {
 	maxDatagram     uint64
 	driver          *handshake.Driver
 	failed          error
+	// Optional handshake-only CID/path observation, before frame effects.
+	onAuthenticated func(recovery.Space, wire.Header) (accept, validated bool)
 }
 type ReceiveSettings struct {
 	LocalCID, InitialCID         []byte // InitialCID is an additional accepted Initial DCID (server)
@@ -198,6 +200,13 @@ func (r *Receiver) Datagram(data []byte, now time.Duration, confirmed, validated
 		if (sp == recovery.Application && b[0]&0x1c != 0) || (sp != recovery.Application && b[0]&0x0c != 0) || len(plain) == 0 {
 			r.failed = ErrProtocol
 			return count, r.failed
+		}
+		if r.onAuthenticated != nil {
+			accept, pathValidated := r.onAuthenticated(sp, h)
+			if !accept {
+				continue
+			}
+			validated = validated || pathValidated
 		}
 		// A single frame parse/dispatch pass. Any authenticated error is
 		// terminal; partial effects cannot be replayed as a new packet.

@@ -567,6 +567,10 @@ func (s *Sender) Probe(now time.Duration, confirmed bool) (SendResult, error) {
 	if timer.Kind != recovery.PTOTimer || now < timer.At {
 		return SendResult{}, recovery.ErrState
 	}
+	return s.probeAt(now, timer)
+}
+
+func (s *Sender) probeAt(now time.Duration, timer recovery.Timer) (SendResult, error) {
 	sp := timer.Space
 	pn, ok := s.e.NextNumber(sp)
 	if !ok || s.keys(sp) == nil {
@@ -636,6 +640,9 @@ func (s *Sender) Discard(sp recovery.Space) error {
 	s.crypto[sp].retry = nil
 	if sp == recovery.Initial {
 		s.initial = nil
+	}
+	if s.driver != nil {
+		s.driver.DiscardLevel(level(sp))
 	}
 	return nil
 }

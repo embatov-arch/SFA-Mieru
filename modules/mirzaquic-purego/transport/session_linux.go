@@ -350,6 +350,8 @@ func (q *Session) Handle(sp recovery.Space, f wire.Frame) error {
 		k := int(f.Type - wire.FrameMaxStreamsBidi)
 		q.peerLimit[k] = max(q.peerLimit[k], f.Value)
 		return nil
+	case f.Type == wire.FrameHandshakeDone && !q.server:
+		return nil // repeated HANDSHAKE_DONE after confirmation
 	case f.Type == wire.FrameDatagram || f.Type == wire.FrameDatagramLen:
 		if q.cb.Datagram != nil {
 			q.cb.Datagram(f.Data)
