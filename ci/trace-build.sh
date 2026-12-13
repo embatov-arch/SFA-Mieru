@@ -16,6 +16,7 @@ python3 ci/controller-groups.py
 python3 ci/native-io.py
 python3 ci/rx-reuse.py
 python3 ci/grant-overlap.py
+python3 ci/tun-quantum.py
 gcc -O2 -Wall -Wextra -Werror -o dist/mqtrace-traffic ci/trace-traffic.c
 cd sing-box
 CGO_ENABLED=0 go test -mod=mod github.com/sagernet/sing/common/canceler github.com/sagernet/sing/common/network github.com/sagernet/sing/common/bufio -run '^(TestMQTimeoutPreservesPacketBatch|TestMQDirectOwnership|TestMQGrantedDescriptorReuse)$' -count=1 -v
