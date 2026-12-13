@@ -136,6 +136,39 @@ replace(p,'func (c *naiveConn) Write(p []byte) (n int, err error) {','''func (c 
  if c.writePadding>=paddingCount{if _,ok:=c.Conn.(interface{MQWriteDataBuffer(*buf.Buffer)error});ok{n,err=c.Conn.Write(p);return n,wrapError(err)}}''')
 replace(p,'func (c *naiveConn) WriteBuffer(buffer *buf.Buffer) error {','''func (c *naiveConn) WriteBuffer(buffer *buf.Buffer) error {
  if c.writePadding>=paddingCount{if w,ok:=c.Conn.(interface{MQWriteDataBuffer(*buf.Buffer)error});ok{return wrapError(w.MQWriteDataBuffer(buffer))}}''')
+# Deadline ownership is shared by STREAM and TUIC DATAGRAM. The original
+# move inadvertently hid the type and error helper from the TUIC package.
+# Export the single implementation and update all remaining TUIC consumers.
+shared=C/'stream_linux.go'
+ss=get(shared)
+assert ss.count('type mirzaDeadline struct')==1
+assert ss.count('func mirzaOperationError(')==1
+ss=re.sub(r'\bmirzaDeadline\b','Deadline',ss)
+ss=re.sub(r'\bmirzaOperationError\b','OperationError',ss)
+for old,newname in [('begin','Begin'),('set','Set'),('stop','Stop')]:
+    needle=f'func (d *Deadline) {old}('
+    assert ss.count(needle)==1,needle
+    ss=ss.replace(needle,f'func (d *Deadline) {newname}(')
+    ss=re.sub(rf'\b(d|s\.rd|s\.wd)\.{old}\(',lambda m:m.group(1)+'.'+newname+'(',ss)
+F[shared]=ss
+changed=set()
+for path in sorted(set(P.glob('mirza_*.go')) | {x for x in F if x.parent==P and x.suffix=='.go'}):
+    old=get(path)
+    if not re.search(r'\b(mirzaDeadline|mirzaOperationError)\b',old):continue
+    data=re.sub(r'\bmirzaDeadline\b','mirzaquic.Deadline',old)
+    data=re.sub(r'\bmirzaOperationError\b','mirzaquic.OperationError',data)
+    for before,after in [('begin','Begin'),('set','Set'),('stop','Stop')]:
+        data=re.sub(rf'\b(rd|wd)\.{before}\(',lambda m:m.group(1)+'.'+after+'(',data)
+    if '"github.com/sagernet/sing-box/common/mirzaquic"' not in data:
+        assert data.count('import (')==1,path
+        data=data.replace('import (','import (\n "github.com/sagernet/sing-box/common/mirzaquic"',1)
+    F[path]=data
+    changed.add(path.name)
+assert {'mirza_packet.go','mirza_owned_tx.go'}<=changed,changed
+for path in set(P.glob('mirza_*.go')) | {x for x in F if x.parent==P and x.suffix=='.go'}:
+    assert not re.search(r'\b(mirzaDeadline|mirzaOperationError)\b',get(path)),path
+print('MQ_SHARED_DEADLINE_CONSUMERS='+','.join(sorted(changed)),flush=True)
+
 # Validate every anchor before writing any file; format only Go sources.
 for p,s in F.items():p.parent.mkdir(parents=True,exist_ok=True);p.write_text(s)
 sp.check_call(['gofmt','-w',*[str(p) for p in F if p.suffix=='.go']])
