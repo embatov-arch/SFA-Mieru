@@ -119,3 +119,13 @@ The existing external QUIC test job also tests the 50-byte TUIC v5 auth command
 using both TLS exporters independently, plus a batch of numbered DATAGRAMs and
 reverse DATAGRAM delivery. This is not yet a full TUIC server interoperability
 or sing-box/TUN/APK integration gate; the native outbound is unchanged.
+
+### Stage 21B1: borrowed TUIC header and payload batch API
+`Session.SendDatagramParts` uses the existing packet slab, keys, recovery,
+controller, pacing and native batch I/O. Header and payload are appended once
+into that slab rather than concatenated into a temporary application buffer.
+`tuicwire` provides a caller-buffer header encoder, borrowed parser and
+fragment size plan. It does not own application queues or reassembly.
+The connected external QUIC gate now checks actual TUIC packet command bytes
+against an independent expected layout. This is a prerequisite for the actual
+sing-box adapter; the legacy outbound, TUN path and APK are not changed here.

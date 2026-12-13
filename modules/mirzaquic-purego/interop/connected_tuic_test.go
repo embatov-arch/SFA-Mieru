@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 
 	quic "github.com/quic-go/quic-go"
 	"mirzaquic/purego/transport"
+	"mirzaquic/purego/tuicwire"
 )
 
 // Test the actual TUIC v5 authentication bytes used by the existing outbound,
@@ -73,10 +75,16 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 		}
 	}
 	var backing [count][1100]byte
-	var batch [count][]byte
+	var batch [count]transport.DatagramParts
+	var headers [count][tuicwire.MaxPacketHeader]byte
+	addr := []byte{1, 127, 0, 0, 1, 0, 53}
 	for i := range batch {
-		batch[i] = backing[i][:]
-		binary.BigEndian.PutUint32(batch[i], uint32(i))
+		binary.BigEndian.PutUint32(backing[i][:], uint32(i))
+		header, e := tuicwire.Header(headers[i][:0], 42, uint16(i), 1, 0, addr, len(backing[i]))
+		if e != nil {
+			t.Fatal(e)
+		}
+		batch[i] = transport.DatagramParts{Header: header, Payload: backing[i][:]}
 	}
 	suffix := batch[:]
 	authenticated, enabled, sentAuth := false, false, false
@@ -110,7 +118,10 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 			if !enabled || len(suffix) == 0 {
 				return false, transport.SendResult{}, nil
 			}
-			out, e := q.SendDatagrams(at, suffix)
+			if q.MaxDatagramSize() < 1117 {
+				return false, transport.SendResult{}, errors.New("insufficient negotiated DATAGRAM capacity")
+			}
+			out, e := q.SendDatagramParts(at, suffix)
 			suffix = suffix[out.Accepted:]
 			return len(suffix) > 0, out, e
 		},
@@ -190,12 +201,17 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		if len(b) != 1100 {
+		if len(b) != 1117 {
 			t.Fatal("DATAGRAM size", len(b))
 		}
-		seq := binary.BigEndian.Uint32(b)
-		if seq >= count || seen[seq] || !bytes.Equal(b, backing[seq][:]) {
-			t.Fatal("DATAGRAM mismatch", seq)
+		// Independent expected bytes: do not validate the writer with its own parser.
+		seq := binary.BigEndian.Uint32(b[17:])
+		if seq >= count || seen[seq] {
+			t.Fatal("DATAGRAM sequence", seq)
+		}
+		expected := []byte{5, 2, 0, 42, 0, byte(seq), 1, 0, 4, 76, 1, 127, 0, 0, 1, 0, 53}
+		if !bytes.Equal(b[:17], expected) || !bytes.Equal(b[17:], backing[seq][:]) {
+			t.Fatal("TUIC header or payload mismatch", seq)
 		}
 		seen[seq] = true
 	}
@@ -213,5 +229,5 @@ func TestConnectedTUICAuthAndBatch(t *testing.T) {
 	case <-ctx.Done():
 		t.Fatal(ctx.Err())
 	}
-	t.Log("connected socket batch TX and DATAGRAM RX PASS")
+	t.Log("connected socket vectored TUIC header + payload batch TX and DATAGRAM RX PASS")
 }

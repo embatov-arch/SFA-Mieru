@@ -588,7 +588,29 @@ func (q *Session) Flush(now time.Duration) (SendResult, error) {
 	}
 	return out, e
 }
+
+// MaxDatagramSize reports the current maximum application DATAGRAM payload.
+// Owner only; it may change with path MTU. Includes neither frame nor QUIC header.
+func (q *Session) MaxDatagramSize() int {
+	if q.closed != nil || q.datagramLimit == 0 {
+		return 0
+	}
+	limit := min(uint64(q.s.maxPlain(recovery.Application)), q.datagramLimit)
+	if limit < 2 {
+		return 0
+	}
+	return max(0, maxFrameData(int(limit), 1))
+}
 func (q *Session) SendDatagrams(now time.Duration, b [][]byte) (SendResult, error) {
+	return q.sendDatagrams(now, b, nil)
+}
+
+// SendDatagramParts uses the same keys, pacing, recovery, slab and native I/O
+// as SendDatagrams. The application owns the unsent suffix; no hidden queue.
+func (q *Session) SendDatagramParts(now time.Duration, b []DatagramParts) (SendResult, error) {
+	return q.sendDatagrams(now, nil, b)
+}
+func (q *Session) sendDatagrams(now time.Duration, b [][]byte, parts []DatagramParts) (SendResult, error) {
 	if e := q.check(now); e != nil {
 		return SendResult{}, e
 	}
@@ -596,7 +618,7 @@ func (q *Session) SendDatagrams(now time.Duration, b [][]byte) (SendResult, erro
 		return SendResult{}, e
 	}
 	q.s.applyPathMTU()
-	out, e := q.s.SendDatagrams(now, b, q.datagramLimit)
+	out, e := q.s.sendDatagrams(now, b, parts, q.datagramLimit)
 	// Do not report a rejected application DATAGRAM as accepted. The owner
 	// must resize/drop it according to the new payload limit.
 	if errors.Is(e, syscall.EMSGSIZE) {

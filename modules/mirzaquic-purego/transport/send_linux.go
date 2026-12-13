@@ -311,6 +311,12 @@ func (s *Sender) packet(sp recovery.Space, pn uint64, b []byte, frame wire.Frame
 	return s.packetAt(sp, pn, b, frame, ack, s.mtu, sp == recovery.Initial)
 }
 func (s *Sender) packetAt(sp recovery.Space, pn uint64, b []byte, frame wire.Frame, ack []byte, mtu int, pad bool) (Datagram, error) {
+	return s.packetAtParts(sp, pn, b, frame, ack, nil, mtu, pad)
+}
+
+// A protocol prefix and a borrowed payload go directly into the existing
+// ciphertext slab. There is no concatenation buffer or additional packetizer.
+func (s *Sender) packetAtParts(sp recovery.Space, pn uint64, b []byte, frame wire.Frame, ack, prefix []byte, mtu int, pad bool) (Datagram, error) {
 	var d Datagram
 	k := s.keys(sp)
 	if k == nil {
@@ -318,7 +324,13 @@ func (s *Sender) packetAt(sp recovery.Space, pn uint64, b []byte, frame wire.Fra
 	}
 	kind, scid := s.headerKind(sp)
 	n := len(ack)
-	if n == 0 {
+	if len(prefix) != 0 {
+		if sp != recovery.Application || frame.Type != wire.FrameDatagramLen || len(ack) != 0 || len(prefix) > mtu || len(frame.Data) > mtu-len(prefix) {
+			return d, wire.ErrInvalid
+		}
+		size := len(prefix) + len(frame.Data)
+		n = 1 + wire.VarintLen(uint64(size)) + size
+	} else if n == 0 {
 		n = framePlainLen(frame)
 	}
 	plain := n
@@ -335,6 +347,17 @@ func (s *Sender) packetAt(sp recovery.Space, pn uint64, b []byte, frame wire.Fra
 	}
 	if len(ack) > 0 {
 		b = append(b, ack...)
+	} else if len(prefix) != 0 {
+		b, err = wire.AppendVarint(b, wire.FrameDatagramLen)
+		if err != nil {
+			return d, err
+		}
+		b, err = wire.AppendVarint(b, uint64(len(prefix)+len(frame.Data)))
+		if err != nil {
+			return d, err
+		}
+		b = append(b, prefix...)
+		b = append(b, frame.Data...)
 	} else {
 		b, err = wire.AppendFrame(b, frame)
 		if err != nil {
@@ -524,11 +547,25 @@ func (s *Sender) SendDatagram(now time.Duration, b []byte, peerLimit uint64) (Se
 
 // SendDatagrams borrows input until return; only the accepted prefix is sent.
 // Loss never queues a DATAGRAM for retransmission.
+// DatagramParts borrows the protocol header and payload until Send returns.
+// Only the accepted prefix is sent; no caller memory is retained.
+type DatagramParts struct{ Header, Payload []byte }
+
 func (s *Sender) SendDatagrams(now time.Duration, data [][]byte, peerLimit uint64) (SendResult, error) {
+	return s.sendDatagrams(now, data, nil, peerLimit)
+}
+func (s *Sender) SendDatagramParts(now time.Duration, parts []DatagramParts, peerLimit uint64) (SendResult, error) {
+	return s.sendDatagrams(now, nil, parts, peerLimit)
+}
+func (s *Sender) sendDatagrams(now time.Duration, data [][]byte, parts []DatagramParts, peerLimit uint64) (SendResult, error) {
+	count := len(data)
+	if parts != nil {
+		count = len(parts)
+	}
 	if s.failed != nil {
 		return SendResult{}, s.failed
 	}
-	if len(data) == 0 {
+	if count == 0 {
 		return SendResult{}, nil
 	}
 	if s.keys(recovery.Application) == nil || peerLimit == 0 {
@@ -539,17 +576,27 @@ func (s *Sender) SendDatagrams(now time.Duration, data [][]byte, peerLimit uint6
 	if !ok {
 		return SendResult{}, wire.ErrInvalid
 	}
-	n := min(len(data), len(s.batch))
+	n := min(count, len(s.batch))
 	limit := s.maxPlain(recovery.Application)
 	var prepared uint64
 	blocked := NotBlocked
-	for i, b := range data[:n] {
+	for i := 0; i < n; i++ {
+		var prefix, b []byte
+		if parts != nil {
+			prefix, b = parts[i].Header, parts[i].Payload
+		} else {
+			b = data[i]
+		}
 		if i > 0 && s.keys(recovery.Application).Remaining() == 0 {
 			n = i
 			blocked = BatchQuantum
 			break
 		}
-		size := 1 + wire.VarintLen(uint64(len(b))) + len(b)
+		if len(prefix) > limit || len(b) > limit-len(prefix) {
+			return SendResult{}, wire.ErrInvalid
+		}
+		payload := len(prefix) + len(b)
+		size := 1 + wire.VarintLen(uint64(payload)) + payload
 		if size > limit || uint64(size) > peerLimit {
 			return SendResult{}, wire.ErrInvalid
 		}
@@ -560,7 +607,7 @@ func (s *Sender) SendDatagrams(now time.Duration, data [][]byte, peerLimit uint6
 			break
 		}
 		prepared += wireSize
-		d, err := s.packet(recovery.Application, pn+uint64(i), s.slab[i*s.mtu:(i+1)*s.mtu:(i+1)*s.mtu], wire.Frame{Type: wire.FrameDatagramLen, Data: b}, nil)
+		d, err := s.packetAtParts(recovery.Application, pn+uint64(i), s.slab[i*s.mtu:(i+1)*s.mtu:(i+1)*s.mtu], wire.Frame{Type: wire.FrameDatagramLen, Data: b}, nil, prefix, s.mtu, false)
 		if err != nil {
 			return SendResult{}, err
 		}
@@ -570,7 +617,7 @@ func (s *Sender) SendDatagrams(now time.Duration, data [][]byte, peerLimit uint6
 		return SendResult{Blocked: blocked}, nil
 	}
 	out, err := s.e.Send(now, s.batch[:n])
-	if out.Accepted == n && n < len(data) && out.Blocked == NotBlocked {
+	if out.Accepted == n && n < count && out.Blocked == NotBlocked {
 		out.Blocked = blocked
 		if blocked == NotBlocked {
 			out.Blocked = BatchQuantum
