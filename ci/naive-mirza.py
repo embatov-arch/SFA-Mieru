@@ -152,21 +152,45 @@ for old,newname in [('begin','Begin'),('set','Set'),('stop','Stop')]:
     ss=re.sub(rf'\b(d|s\.rd|s\.wd)\.{old}\(',lambda m:m.group(1)+'.'+newname+'(',ss)
 F[shared]=ss
 changed=set()
-for path in sorted(set(P.glob('mirza_*.go')) | {x for x in F if x.parent==P and x.suffix=='.go'}):
+paths=set(P.glob('mirza_*.go')) | {
+    x for x in F if x.parent==P and x.suffix=='.go'
+}
+for path in sorted(paths):
     old=get(path)
-    if not re.search(r'\b(mirzaDeadline|mirzaOperationError)\b',old):continue
     data=re.sub(r'\bmirzaDeadline\b','mirzaquic.Deadline',old)
     data=re.sub(r'\bmirzaOperationError\b','mirzaquic.OperationError',data)
     for before,after in [('begin','Begin'),('set','Set'),('stop','Stop')]:
-        data=re.sub(rf'\b(rd|wd)\.{before}\(',lambda m:m.group(1)+'.'+after+'(',data)
-    if '"github.com/sagernet/sing-box/common/mirzaquic"' not in data:
+        data=re.sub(
+            rf'\b(rd|wd)\.{before}\(',
+            lambda m:m.group(1)+'.'+after+'(',
+            data
+        )
+    if data==old:
+        continue
+    if re.search(r'\bmirzaquic\.(Deadline|OperationError)\b',data) and '"github.com/sagernet/sing-box/common/mirzaquic"' not in data:
         assert data.count('import (')==1,path
-        data=data.replace('import (','import (\n "github.com/sagernet/sing-box/common/mirzaquic"',1)
+        data=data.replace(
+            'import (',
+            'import (\n "github.com/sagernet/sing-box/common/mirzaquic"',
+            1
+        )
     F[path]=data
     changed.add(path.name)
-assert {'mirza_packet.go','mirza_owned_tx.go'}<=changed,changed
-for path in set(P.glob('mirza_*.go')) | {x for x in F if x.parent==P and x.suffix=='.go'}:
-    assert not re.search(r'\b(mirzaDeadline|mirzaOperationError)\b',get(path)),path
+
+assert {
+    'mirza_packet.go',
+    'mirza_owned_tx.go',
+    'mirza_direct.go'
+}<=changed,changed
+
+for path in paths:
+    data=get(path)
+    assert not re.search(
+        r'\b(mirzaDeadline|mirzaOperationError)\b',data
+    ),path
+    assert not re.search(
+        r'\b(rd|wd)\.(begin|set|stop)\(',data
+    ),path
 print('MQ_SHARED_DEADLINE_CONSUMERS='+','.join(sorted(changed)),flush=True)
 
 # Validate every anchor before writing any file; format only Go sources.
