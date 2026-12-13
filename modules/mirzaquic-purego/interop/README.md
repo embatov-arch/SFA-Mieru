@@ -86,3 +86,14 @@ counters (including setup) are logged after owner shutdown. The separate
 profile job measures CPU and cumulative allocated space at 100/300/1000
 Mbit/s, one and two P. Profile trials are not used as unprofiled benchmark
 samples. Any improvement in measured CPU or RSS remains to be demonstrated.
+
+### Stage 20E: hot I/O and timer A/B
+
+The socket remains caller-owned and RawConn.Control retains descriptor lifetime
+protection. Prebound callbacks remove per-call escaping captures; no additional
+packet queue or payload copy. Earlier armed one-shot timers can service later
+requested deadlines by rechecking the authoritative heap; idle disarms normally.
+The paired CI job alternates baseline and candidate binaries on one runner for
+100/300/500/700/1000 Mbps at GOMAXPROCS 1/2, two repeats. CPU includes both peers
+and the generator. The job reports real loss and shortfall, not an arbitrary
+performance PASS threshold. Existing functional and paced jobs remain enabled.

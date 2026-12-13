@@ -247,6 +247,13 @@ func (l *Loop) arm(at, now time.Duration) error {
 	if l.armedAt == at {
 		return nil
 	}
+	// An already armed earlier one-shot is sufficient to observe a later
+	// deadline. On expiry the owner re-evaluates the authoritative heap;
+	// no session is run before its own deadline. Never defer an earlier
+	// request, and disarm normally when the owner has no future work.
+	if at != recovery.NoTime && l.armedAt != recovery.NoTime && l.armedAt < at {
+		return nil
+	}
 	spec := timerSpec{}
 	if at != recovery.NoTime {
 		spec.Value = syscall.NsecToTimespec(int64(max(time.Nanosecond, at-now)))

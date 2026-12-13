@@ -38,22 +38,28 @@ type Packet struct {
 }
 type Counters struct{ SendCalls, ReceiveCalls, SentPackets, ReceivedPackets, GSOMessages, GSOPackets, GROPackets, GSOFallbacks uint64 }
 type Batch struct {
-	raw         syscall.RawConn
-	gso         bool
-	ecn         bool
-	connectedV4 bool
-	tos4, tos6  uint8
-	stats       Counters
-	tx          [BatchSize]message
-	txiov       [BatchSize]syscall.Iovec
-	txaddr      [BatchSize]sockaddr
-	txctrl      [BatchSize][48]byte
-	ends        [BatchSize]int
-	rx          [BatchSize]message
-	rxiov       [BatchSize]syscall.Iovec
-	rxaddr      [BatchSize]sockaddr
-	rxctrl      [BatchSize][64]byte
-	rxbuf       []byte
+	raw syscall.RawConn
+	// Bound once, not escaping closures and result boxes on every syscall.
+	// RawConn.Control still pins the original caller-owned descriptor.
+	txCall, rxCall     func(uintptr)
+	txCount            int
+	txResult, rxResult uintptr
+	txErrno, rxErrno   syscall.Errno
+	gso                bool
+	ecn                bool
+	connectedV4        bool
+	tos4, tos6         uint8
+	stats              Counters
+	tx                 [BatchSize]message
+	txiov              [BatchSize]syscall.Iovec
+	txaddr             [BatchSize]sockaddr
+	txctrl             [BatchSize][48]byte
+	ends               [BatchSize]int
+	rx                 [BatchSize]message
+	rxiov              [BatchSize]syscall.Iovec
+	rxaddr             [BatchSize]sockaddr
+	rxctrl             [BatchSize][64]byte
+	rxbuf              []byte
 }
 
 // New preserves the caller's socket (including bind, mark and Android protection).
@@ -64,6 +70,7 @@ func New(c *net.UDPConn, gso, gro bool) (*Batch, bool, error) {
 		return nil, false, e
 	}
 	b := &Batch{raw: raw, gso: gso, rxbuf: make([]byte, BatchSize*65536)}
+	b.txCall, b.rxCall = b.sendControl, b.receiveControl
 	enabled := false
 	if gro {
 		e = raw.Control(func(fd uintptr) { enabled = syscall.SetsockoptInt(int(fd), syscall.IPPROTO_UDP, udpGRO, 1) == nil })
@@ -175,6 +182,27 @@ func (b *Batch) plan(p []Packet) (int, error) {
 	return m, nil
 }
 
+// Only the Batch owner invokes these prebound callbacks. No fd survives
+// RawConn.Control, and the syscall retains the same nonblocking flags.
+func (b *Batch) sendControl(fd uintptr) {
+	for {
+		b.stats.SendCalls++
+		b.txResult, _, b.txErrno = syscall.Syscall6(sysSendMmsg, fd, uintptr(unsafe.Pointer(&b.tx[0])), uintptr(b.txCount), syscall.MSG_DONTWAIT, 0, 0)
+		if b.txErrno != syscall.EINTR {
+			return
+		}
+	}
+}
+func (b *Batch) receiveControl(fd uintptr) {
+	for {
+		b.stats.ReceiveCalls++
+		b.rxResult, _, b.rxErrno = syscall.Syscall6(syscall.SYS_RECVMMSG, fd, uintptr(unsafe.Pointer(&b.rx[0])), BatchSize, syscall.MSG_DONTWAIT, 0, 0)
+		if b.rxErrno != syscall.EINTR {
+			return
+		}
+	}
+}
+
 // TrySend sends up to BatchSize packets; n is the exact accepted prefix.
 // EAGAIN/partial send leaves the unsent suffix with the caller. No padding,
 // no payload copy, no waiting for more packets and no hidden packet queue.
@@ -191,20 +219,12 @@ func (b *Batch) TrySend(p []Packet) (n int, err error) {
 		if e != nil {
 			return 0, e
 		}
-		var sent uintptr
-		var errno syscall.Errno
-		e = b.raw.Control(func(fd uintptr) {
-			for {
-				b.stats.SendCalls++
-				sent, _, errno = syscall.Syscall6(sysSendMmsg, fd, uintptr(unsafe.Pointer(&b.tx[0])), uintptr(m), syscall.MSG_DONTWAIT, 0, 0)
-				if errno != syscall.EINTR {
-					break
-				}
-			}
-		})
+		b.txCount = m
+		e = b.raw.Control(b.txCall)
 		if e != nil {
 			return 0, e
 		}
+		sent, errno := b.txResult, b.txErrno
 		if errno != 0 {
 			if b.gso && (errno == syscall.EINVAL || errno == syscall.EIO || errno == syscall.ENOPROTOOPT || errno == syscall.EOPNOTSUPP) {
 				b.gso = false
@@ -238,20 +258,11 @@ func (b *Batch) TryReceive(consume func(Packet)) (int, error) {
 		b.rxiov[i] = syscall.Iovec{Base: &b.rxbuf[i*65536], Len: 65536}
 		b.rx[i] = message{Header: syscall.Msghdr{Name: &b.rxaddr[i][0], Namelen: 28, Iov: &b.rxiov[i], Iovlen: 1, Control: &b.rxctrl[i][0], Controllen: 64}}
 	}
-	var got uintptr
-	var errno syscall.Errno
-	e := b.raw.Control(func(fd uintptr) {
-		for {
-			b.stats.ReceiveCalls++
-			got, _, errno = syscall.Syscall6(syscall.SYS_RECVMMSG, fd, uintptr(unsafe.Pointer(&b.rx[0])), BatchSize, syscall.MSG_DONTWAIT, 0, 0)
-			if errno != syscall.EINTR {
-				break
-			}
-		}
-	})
+	e := b.raw.Control(b.rxCall)
 	if e != nil {
 		return 0, e
 	}
+	got, errno := b.rxResult, b.rxErrno
 	if errno != 0 {
 		return 0, errno
 	}

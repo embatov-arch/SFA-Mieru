@@ -117,3 +117,27 @@ jobs:
         with:
           name: mirzaquic-profile-results
           path: modules/mirzaquic-purego/interop/profile-results/
+  io-ab-quic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: modules/mirzaquic-purego/interop
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Same-runner baseline and candidate I/O A/B
+        run: bash run-io-ab.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mirzaquic-io-ab-results
+          path: modules/mirzaquic-purego/interop/io-ab-results/
