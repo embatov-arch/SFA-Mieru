@@ -164,3 +164,43 @@ jobs:
         with:
           name: mirzaquic-batch-diag-results
           path: modules/mirzaquic-purego/interop/batch-diag-results/
+  singbox-purego-integration:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          path: sing-box
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Build original TUIC server
+        run: |
+          mkdir -p dist
+          cd sing-box
+          go build -mod=mod -tags with_quic,with_gvisor,badlinkname,tfogo_checklinkname0 -o ../dist/sing-box-baseline ./cmd/sing-box
+      - name: Build replacement TUIC outbound and Android ARM64 package
+        run: |
+          bash ci/overlay-purego.sh
+          cd sing-box
+          go build -mod=mod -tags with_quic,with_gvisor,with_mirzaquic_purego,badlinkname,tfogo_checklinkname0 -o ../dist/sing-box-mirza ./cmd/sing-box
+          GOOS=android GOARCH=arm64 go build -mod=mod -tags with_quic,with_mirzaquic_purego,badlinkname,tfogo_checklinkname0 ./protocol/tuic
+      - name: Actual sing-box TUIC TCP UDP SOCKS and TUN integration
+        run: sudo env MQ_EXPECT_SESSION=MIRZAQUIC_PUREGO_SESSION=OK bash ci/integration.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mirzaquic-singbox-purego-integration
+          path: |
+            ci-results/*.log
+            dist/sing-box-mirza
+          if-no-files-found: warn

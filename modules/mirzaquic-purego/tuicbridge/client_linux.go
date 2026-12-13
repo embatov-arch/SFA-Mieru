@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"time"
 
 	"mirzaquic/purego/transport"
@@ -18,10 +19,16 @@ var ErrConnectedSocket = errors.New("tuic: connected UDP socket required")
 // This is the UDP client core, not yet a net.Conn or a sing-box outbound.
 // It creates exactly one Run goroutine, no per-packet worker or second queue.
 type Client struct {
-	loop   *transport.Loop
-	writer *BatchWriter
-	done   chan struct{}
-	reason error // published by closing done, owner-local until then
+	loop      *transport.Loop
+	writer    *BatchWriter
+	done      chan struct{}
+	reason    error // published by closing done, owner-local until then
+	opsMu     sync.Mutex
+	ops       []*ownerCall
+	opsClosed error
+	wake      func() error
+	retire    map[uint64]struct{}
+	batchGate chan struct{}
 }
 
 // DialConnected borrows the original connected UDP socket. The setup context
@@ -48,7 +55,7 @@ func DialConnected(setup, lifetime context.Context, socket *net.UDPConn, cfg tra
 	if err != nil {
 		return nil, err
 	}
-	c := &Client{loop: l, writer: NewBatchWriter(), done: make(chan struct{})}
+	c := &Client{loop: l, writer: NewBatchWriter(), done: make(chan struct{}), retire: make(map[uint64]struct{}), batchGate: make(chan struct{}, 1)}
 	ready := make(chan struct{})
 	var auth [50]byte
 	auth[0] = 5
@@ -61,6 +68,7 @@ func DialConnected(setup, lifetime context.Context, socket *net.UDPConn, cfg tra
 				e = transport.ErrSessionClosed
 			}
 			c.reason = e
+			c.closeCalls(e)
 			c.writer.Closed(e)
 			clear(auth[:])
 			// A shared loop otherwise remains alive with zero connections.
@@ -68,7 +76,10 @@ func DialConnected(setup, lifetime context.Context, socket *net.UDPConn, cfg tra
 			_ = l.Close()
 		},
 		Work: func(q *transport.Session, _ time.Duration) error {
-			if !tlsReady || released {
+			if released {
+				return c.serviceCalls(q)
+			}
+			if !tlsReady {
 				return nil
 			}
 			if !opened {
@@ -122,7 +133,8 @@ func DialConnected(setup, lifetime context.Context, socket *net.UDPConn, cfg tra
 		_ = l.Close()
 		return nil, err
 	}
-	if err = c.writer.Bind(h.Wake); err != nil {
+	c.wake = h.Wake
+	if err = c.writer.Bind(c.wake); err != nil {
 		_ = l.Close()
 		return nil, err
 	}
@@ -134,6 +146,7 @@ func DialConnected(setup, lifetime context.Context, socket *net.UDPConn, cfg tra
 		if c.reason == nil {
 			c.reason = transport.ErrSessionClosed
 		}
+		c.closeCalls(c.reason)
 		c.writer.Closed(c.reason)
 		close(c.done)
 	}()
@@ -160,6 +173,10 @@ func DialConnected(setup, lifetime context.Context, socket *net.UDPConn, cfg tra
 // WriteBatch borrows caller-owned buffers until completion or cancellation.
 // A concurrent submission receives ErrWriterBusy, never a hidden queue.
 func (c *Client) WriteBatch(ctx context.Context, packets []Packet) (WriteResult, error) {
+	if e := c.enterBatch(ctx); e != nil {
+		return WriteResult{}, e
+	}
+	defer c.leaveBatch()
 	return c.writer.WriteBatch(ctx, packets)
 }
 

@@ -37,6 +37,7 @@ type BatchWriter struct {
 	done            chan struct{}
 	active, pending bool
 	packets         []Packet
+	raw             []byte
 	cursor          Cursor
 	scratch         Batch
 	result          WriteResult
@@ -73,6 +74,7 @@ func (w *BatchWriter) finishLocked(err error) {
 	w.result = WriteResult{Completed: w.cursor.Completed(), Partial: w.cursor.fragment != 0}
 	w.err = err
 	w.packets = nil
+	w.raw = nil
 	w.cursor = Cursor{}
 	w.pending = false
 	w.done <- struct{}{}
@@ -82,6 +84,16 @@ func (w *BatchWriter) finishLocked(err error) {
 // on cancellation. The caller must not mutate them while the call is active.
 // No copy or admission of a second batch. The caller retains all buffers.
 func (w *BatchWriter) WriteBatch(ctx context.Context, p []Packet) (WriteResult, error) {
+	return w.write(ctx, p, nil)
+}
+func (w *BatchWriter) WriteRaw(ctx context.Context, p []byte) error {
+	if len(p) == 0 {
+		return tuicwire.ErrPacket
+	}
+	_, e := w.write(ctx, nil, p)
+	return e
+}
+func (w *BatchWriter) write(ctx context.Context, p []Packet, raw []byte) (WriteResult, error) {
 	if err := ctx.Err(); err != nil {
 		return WriteResult{}, err
 	}
@@ -99,12 +111,12 @@ func (w *BatchWriter) WriteBatch(ctx context.Context, p []Packet) (WriteResult, 
 		w.mu.Unlock()
 		return WriteResult{}, ErrWriterBusy
 	}
-	if len(p) == 0 {
+	if len(p) == 0 && raw == nil {
 		w.mu.Unlock()
 		return WriteResult{}, nil
 	}
 	w.active, w.pending = true, true
-	w.packets, w.cursor = p, Cursor{}
+	w.packets, w.cursor, w.raw = p, Cursor{}, raw
 	w.result, w.err = WriteResult{}, nil
 	wake := w.wake
 	w.mu.Unlock()
@@ -140,6 +152,18 @@ func (w *BatchWriter) Datagrams(q *transport.Session, now time.Duration) (bool, 
 	defer w.mu.Unlock()
 	if !w.pending {
 		return false, transport.SendResult{}, nil
+	}
+	if w.raw != nil {
+		out, e := q.SendDatagrams(now, [][]byte{w.raw})
+		if out.Accepted == 1 {
+			w.finishLocked(e)
+			return false, out, e
+		}
+		if e != nil && !errors.Is(e, syscall.EAGAIN) {
+			w.finishLocked(e)
+			return false, out, e
+		}
+		return true, out, e
 	}
 	out, err := w.scratch.Send(q, now, w.packets, &w.cursor)
 	if err != nil && errors.Is(err, syscall.EAGAIN) && !w.cursor.Done(w.packets) {

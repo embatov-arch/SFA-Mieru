@@ -229,3 +229,5 @@ func (t *TX) Abort() {
 	t.head = 0
 	t.ack.later = nil
 }
+
+func (t *TX) Writable() bool { return !t.fin && !t.aborted }

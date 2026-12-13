@@ -164,3 +164,17 @@ No extra packet queue, payload copy, periodic flush or second network socket.
 The external QUIC test exercises this API rather than a hand-built client.
 TCP stream adapter, TUIC RX association ownership, sing-box/TUN wiring and
 full TUIC server validation remain pending.
+
+### Stage 21C: actual sing-box TUIC replacement
+The experimental `with_mirzaquic_purego` overlay replaces the existing TUIC
+outbound with the connected Pure Go client. The old native build is unchanged.
+TCP uses the existing TX owner and RX gap store in pull mode, with receive
+credit raised only on consumption. Standard mutable net.Conn writes copy once;
+sing WriteBuffer transfers ownership. UDP uses PacketBatchWriter and the
+existing sing-tun batch interfaces, without a second packet queue. RX demux
+retains one application-owned payload; headroom and fragment assembly can
+require a final copy. The new CI job builds the pinned original server and
+replacement client and executes the existing SOCKS and TUN integration fixture.
+Android ARM64 outbound compile is not a full APK or an Android runtime test.
+This integration does not replace quic-go in other QUIC protocols or in the
+original inbound. No existing release workflow or production server changes.

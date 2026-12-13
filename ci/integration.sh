@@ -112,7 +112,7 @@ cat "$OUT/test.log"
 stop_pid "$CP";CP='';stop_pid "$SP";SP=''
 echo '=== NATIVE TRANSPORT REPORT ==='
 grep -E 'MIRZAQUIC_|^IO_|^TX_|^RX_|^GSO_|^GRO_|^PEAK_|^POLL_|^ENGINE_' "$OUT/client.log"||true
-if [ "$STATUS" = 0 ] && grep -q '^SINGBOX_NATIVE_INTEGRATION=PASS$' "$OUT/test.log" && grep -q '^MIRZAQUIC_NATIVE_SESSION=OK$' "$OUT/client.log";then
+if [ "$STATUS" = 0 ] && grep -q '^SINGBOX_NATIVE_INTEGRATION=PASS$' "$OUT/test.log" && grep -q "^${MQ_EXPECT_SESSION:-MIRZAQUIC_NATIVE_SESSION=OK}$" "$OUT/client.log";then
  echo '=== MIRZAQUIC SING-BOX INTEGRATION PASS ==='
 else
  tail -n 60 "$OUT/client.log";tail -n 40 "$OUT/server.log";exit 1

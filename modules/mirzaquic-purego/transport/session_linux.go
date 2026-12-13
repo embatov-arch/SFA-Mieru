@@ -28,6 +28,8 @@ type SessionCallbacks struct {
 	Reset    func(id, code uint64)
 	Stop     func(id, code uint64)
 	Datagram func([]byte)
+	// PullStreams selects bounded RX storage and explicit ReadStream consumption.
+	PullStreams bool
 }
 type SessionSettings struct {
 	Local              handshake.Parameters // exactly the parameters supplied to TLS
@@ -242,6 +244,12 @@ func (q *Session) StopReading(id, code uint64) error {
 		return e
 	}
 	t.stopReading = true
+	if q.cb.PullStreams {
+		t.rx.DiscardBuffered()
+		if e := q.credit(id, t, t.rx.Offset(), true); e != nil {
+			return e
+		}
+	}
 	delete(q.s.controls, controlKey{wire.FrameMaxStreamData, id})
 	return nil
 }
@@ -286,11 +294,20 @@ func (q *Session) Handle(sp recovery.Space, f wire.Frame) error {
 		if e != nil {
 			return e
 		}
-		if e = t.rx.Push(f.Offset, f.Data, f.Fin(), func(b []byte) {
-			if q.cb.Data != nil && !t.stopReading {
-				q.cb.Data(f.StreamID, b)
+		if q.cb.PullStreams {
+			if t.stopReading {
+				e = t.rx.DiscardFrame(f.Offset, f.Data, f.Fin())
+			} else {
+				e = t.rx.Buffer(f.Offset, f.Data, f.Fin())
 			}
-		}); e != nil {
+		} else {
+			e = t.rx.Push(f.Offset, f.Data, f.Fin(), func(b []byte) {
+				if q.cb.Data != nil && !t.stopReading {
+					q.cb.Data(f.StreamID, b)
+				}
+			})
+		}
+		if e != nil {
 			return e
 		}
 		// Reset has already consumed final size, not merely contiguous offset.
@@ -707,4 +724,46 @@ func (q *Session) Close(reason error) {
 	q.s.controlSent = nil
 	q.s.slab = nil
 	q.s.ackScratch = nil
+}
+
+// ReadStream is owner-only. It returns ErrBlocked until contiguous data is
+// available, and raises receive credit only after the application consumes it.
+func (q *Session) ReadStream(id uint64, dst []byte) (int, error) {
+	if q.closed != nil {
+		return 0, q.closed
+	}
+	t := q.streams[id]
+	if !q.cb.PullStreams || t == nil || t.rx == nil || t.released {
+		return 0, ErrStreamState
+	}
+	if t.stopReading {
+		return 0, stream.ErrClosed
+	}
+	n, e := t.rx.ReadBuffered(dst)
+	if n > 0 && !t.rxNotified {
+		if x := q.credit(id, t, t.rx.Offset(), t.rx.Done()); x != nil {
+			return n, x
+		}
+		if t.rx.Done() {
+			t.rxNotified = true
+			delete(q.s.controls, controlKey{wire.FrameStopSending, id})
+			if q.cb.FIN != nil {
+				q.cb.FIN(id)
+			}
+		}
+	}
+	return n, e
+}
+func (q *Session) WriteAvailable(id uint64) (uint64, error) {
+	if q.closed != nil {
+		return 0, q.closed
+	}
+	t := q.streams[id]
+	if t == nil || t.tx == nil || t.released {
+		return 0, ErrStreamState
+	}
+	if !t.tx.Writable() {
+		return 0, stream.ErrClosed
+	}
+	return t.tx.Available(), nil
 }

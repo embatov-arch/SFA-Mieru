@@ -1,6 +1,7 @@
 package stream
 
 import (
+	"io"
 	"mirzaquic/purego/wire"
 	"sort"
 )
@@ -112,6 +113,10 @@ func (r *RX) Push(offset uint64, data []byte, fin bool, consume func([]byte)) er
 		}
 		return nil
 	}
+	return r.buffer(offset, end, data, fin)
+}
+
+func (r *RX) buffer(offset, end uint64, data []byte, fin bool) error {
 	// Preflight all uncovered bytes before changing state. Keep only the gaps.
 	missing := uint64(0)
 	r.gaps(offset, end, func(a, b uint64) { missing += b - a })
@@ -199,4 +204,89 @@ func (r *RX) Abort() {
 	}
 	r.frags = nil
 	r.reset = true
+}
+
+// Buffer admits STREAM bytes for an asynchronous reader. The same gap store
+// owns all retained data, including contiguous bytes. Credit follows ReadBuffered.
+// A stream uses either Buffer/ReadBuffered or Push, never both.
+func (r *RX) Buffer(offset uint64, data []byte, fin bool) error {
+	end, err := endOf(offset, len(data))
+	if err != nil {
+		return err
+	}
+	if err = r.validate(end, fin); err != nil {
+		return err
+	}
+	if r.reset || end <= r.next || len(data) == 0 {
+		r.account(end, fin)
+		return nil
+	}
+	if offset < r.next {
+		data = data[r.next-offset:]
+		offset = r.next
+	}
+	return r.buffer(offset, end, data, fin)
+}
+
+// ReadBuffered copies directly into the caller's final Read buffer. A partial
+// read retains the original fragment and budget charge until fully consumed.
+func (r *RX) ReadBuffered(dst []byte) (int, error) {
+	if r.reset {
+		return 0, ErrClosed
+	}
+	if len(dst) == 0 {
+		return 0, nil
+	}
+	n, i := 0, 0
+	for n < len(dst) && i < len(r.frags) {
+		f := r.frags[i]
+		if f.offset > r.next {
+			break
+		}
+		if f.end() <= r.next {
+			return n, wire.ErrInvalid
+		}
+		k := copy(dst[n:], f.data[r.next-f.offset:])
+		n += k
+		r.next += uint64(k)
+		if r.next != f.end() {
+			break
+		}
+		r.budget.release(uint64(cap(f.data)))
+		i++
+	}
+	if i != 0 {
+		k := copy(r.frags, r.frags[i:])
+		clear(r.frags[k:])
+		r.frags = r.frags[:k]
+	}
+	if n != 0 {
+		return n, nil
+	}
+	if r.Done() {
+		return 0, io.EOF
+	}
+	return 0, ErrBlocked
+}
+
+// DiscardBuffered is used only when the application stops reading. The
+// highest received offset remains part of QUIC flow/final-size accounting.
+func (r *RX) DiscardBuffered() {
+	for _, f := range r.frags {
+		r.budget.release(uint64(cap(f.data)))
+	}
+	r.frags = nil
+	r.next = r.high
+}
+func (r *RX) DiscardFrame(offset uint64, data []byte, fin bool) error {
+	end, e := endOf(offset, len(data))
+	if e != nil {
+		return e
+	}
+	if e = r.validate(end, fin); e != nil {
+		return e
+	}
+	r.account(end, fin)
+	r.DiscardBuffered()
+	return nil
 }
