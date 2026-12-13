@@ -71,3 +71,26 @@ jobs:
         with:
           name: mirzaquic-performance-results
           path: modules/mirzaquic-purego/interop/perf-results/
+  paced-datagram:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: modules/mirzaquic-purego/interop
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Fixed-rate DATAGRAM loss and CPU matrix
+        run: bash run-paced.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mirzaquic-paced-results
+          path: modules/mirzaquic-purego/interop/paced-results/

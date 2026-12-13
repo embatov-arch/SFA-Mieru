@@ -42,3 +42,32 @@ batch API. This intentionally measures usable end-to-end APIs, not isolated
 crypto or identical internal congestion implementations. Socket offload and ECN
 behavior can differ between implementations. Failed trials remain failures;
 raw logs and CSVs are uploaded regardless of job conclusion.
+
+## Stage 20C: sustained, offered-rate DATAGRAM baseline
+
+The isolated interop module also exercises 100/300/500/700/1000 Mbit/s
+of 1100-byte application DATAGRAM payload, five seconds per trial, with
+GOMAXPROCS=1/2 and two independent trials per pair/rate (40 total). Both
+endpoints are established before measurement; CUBIC, the same socket
+buffer requests, one connection, loopback and 1200-byte packet settings
+are reused from Stage 20B. A virtual application source schedules sequence
+numbers from elapsed monotonic time with a 1 ms wake cadence and a 2 ms
+maximum backlog. Missed offer slots are skipped, not retransmitted or
+sent as an unlimited catch-up burst. The last partial wake interval may
+produce a small source shortfall even on an otherwise idle host.
+
+The report distinguishes target slots, API-accepted messages and unique
+messages delivered by the five-second deadline or by the end of the fixed
+500 ms drain. The two loss percentages are source shortfall (target minus
+submitted / target) and delivery missing (submitted minus received /
+submitted); neither alone identifies kernel packet drops. `total_missing_pct`
+uses the target denominator. `received_Mbps` normalizes delivered messages
+including the drain by the five-second offered window, and `ontime_Mbps`
+uses only deliveries during that window. Late API acceptance and callbacks
+past the drain boundary are reported separately. No production transport
+mechanism is changed, and no loss threshold is hidden behind a test PASS.
+CPU and allocation deltas include both endpoints and the test harness,
+including drain, but exclude setup and shutdown. quic-go uses its public
+copying SendDatagram API while Mirza uses its synchronous batch API.
+GOMAXPROCS is not CPU affinity; this remains a loopback test, not a physical
+link, WAN impairment simulation or Android battery measurement.
