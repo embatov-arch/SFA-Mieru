@@ -152,3 +152,15 @@ including any already accepted complete packets and partial fragment status.
 The connected external QUIC test now exercises this handoff. This is not yet
 wired to the sing-box adapter or TUN; producer ownership and adapter stream
 lifetime remain separate integration work.
+
+### Stage 21B4: reusable connected TUIC UDP client core
+`tuicbridge.DialConnected` uses the caller's connected UDP socket, the existing
+QUIC readiness owner and `BatchWriter`. It exports the TUIC v5 authentication
+key and waits for authentication STREAM data and FIN to be acknowledged before
+returning a client. This is a transport acknowledgement, not proof of account
+acceptance by a full TUIC server. Setup and connection lifetime are separate;
+shutdown joins the owner before the caller can close the borrowed socket.
+No extra packet queue, payload copy, periodic flush or second network socket.
+The external QUIC test exercises this API rather than a hand-built client.
+TCP stream adapter, TUIC RX association ownership, sing-box/TUN wiring and
+full TUIC server validation remain pending.
