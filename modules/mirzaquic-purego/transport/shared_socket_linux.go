@@ -48,7 +48,16 @@ type sharedSocket struct {
 // readiness descriptors. The caller retains socket lifetime. Handshake admission
 // on this socket is a separate layer; unknown CIDs are silently ignored here.
 func NewSharedLoop(socket *net.UDPConn, cidLen int, gso, gro, pmtu bool, now func() time.Duration) (*Loop, *netbatch.Batch, error) {
-	if socket == nil || socket.RemoteAddr() != nil || now == nil || cidLen < 1 || cidLen > 20 {
+	if socket == nil || socket.RemoteAddr() != nil {
+		return nil, nil, recovery.ErrState
+	}
+	return newSharedLoop(socket, cidLen, gso, gro, pmtu, now)
+}
+
+// The client-only entrypoint also permits an already connected dialer socket.
+// Listener and generic attachment APIs keep their unconnected-socket contract.
+func newSharedLoop(socket *net.UDPConn, cidLen int, gso, gro, pmtu bool, now func() time.Duration) (*Loop, *netbatch.Batch, error) {
+	if socket == nil || now == nil || cidLen < 1 || cidLen > 20 {
 		return nil, nil, recovery.ErrState
 	}
 	b, _, e := netbatch.New(socket, gso, gro)

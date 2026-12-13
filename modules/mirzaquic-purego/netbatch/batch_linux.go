@@ -29,7 +29,8 @@ type message struct {
 }
 type sockaddr [28]byte
 
-// Packet.Data is borrowed until Send returns; Peer is empty for connected sockets.
+// Packet.Data is borrowed until Send returns; on connected sockets Peer may
+// be empty or match the fixed peer. Receive always reports the actual peer.
 // Send and receive support unzoned IPv4/IPv6; scoped addresses require a future extension.
 type Packet struct {
 	Data []byte
@@ -48,6 +49,7 @@ type Batch struct {
 	gso                bool
 	ecn                bool
 	connectedV4        bool
+	connectedPeer      netip.AddrPort
 	tos4, tos6         uint8
 	stats              Counters
 	tx                 [BatchSize]message
@@ -70,6 +72,17 @@ func New(c *net.UDPConn, gso, gro bool) (*Batch, bool, error) {
 		return nil, false, e
 	}
 	b := &Batch{raw: raw, gso: gso, rxbuf: make([]byte, BatchSize*65536)}
+	if remote := c.RemoteAddr(); remote != nil {
+		a, ok := remote.(*net.UDPAddr)
+		if !ok {
+			return nil, false, errors.New("invalid connected UDP peer")
+		}
+		peer := a.AddrPort()
+		if !peer.IsValid() || peer.Port() == 0 || peer.Addr().Zone() != "" {
+			return nil, false, errors.New("invalid connected UDP peer")
+		}
+		b.connectedPeer = netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
+	}
 	b.txCall, b.rxCall = b.sendControl, b.receiveControl
 	enabled := false
 	if gro {
@@ -81,6 +94,9 @@ func New(c *net.UDPConn, gso, gro bool) (*Batch, bool, error) {
 	return b, enabled, nil
 }
 func (b *Batch) Stats() Counters { return b.stats }
+
+// ConnectedPeer is immutable after New. The socket must not be reconnected.
+func (b *Batch) ConnectedPeer() netip.AddrPort { return b.connectedPeer }
 func encode(a netip.AddrPort, dst *sockaddr) (uint32, error) {
 	*dst = sockaddr{}
 	if !a.IsValid() {
@@ -141,7 +157,15 @@ func (b *Batch) plan(p []Packet) (int, error) {
 		for j := start; j < i; j++ {
 			b.txiov[j] = syscall.Iovec{Base: &p[j].Data[0], Len: uint64(len(p[j].Data))}
 		}
-		n, e := encode(p[start].Peer, &b.txaddr[m])
+		peer := p[start].Peer
+		if b.connectedPeer.IsValid() {
+			if peer.IsValid() && peer != b.connectedPeer {
+				return 0, errors.New("UDP destination differs from connected peer")
+			}
+			// No msg_name override on a connected/protected socket.
+			peer = netip.AddrPort{}
+		}
+		n, e := encode(peer, &b.txaddr[m])
 		if e != nil {
 			return 0, e
 		}
@@ -280,6 +304,12 @@ func (b *Batch) TryReceive(consume func(Packet)) (int, error) {
 		peer, e := decode(&b.rxaddr[i], h.Namelen)
 		if e != nil {
 			return total, e
+		}
+		if b.connectedPeer.IsValid() {
+			if peer.IsValid() && peer != b.connectedPeer {
+				return total, errors.New("UDP source differs from connected peer")
+			}
+			peer = b.connectedPeer
 		}
 		seg := n
 		var ecn uint8

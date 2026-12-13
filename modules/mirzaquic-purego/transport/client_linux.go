@@ -21,10 +21,10 @@ type ClientSettings struct {
 }
 
 func NewClientLoop(socket *net.UDPConn, c ClientSettings, now func() time.Duration) (*Loop, error) {
-	if c.MaxConnections < 1 {
+	if socket == nil || c.MaxConnections < 1 || (socket.RemoteAddr() != nil && c.MaxConnections != 1) {
 		return nil, recovery.ErrState
 	}
-	l, _, e := NewSharedLoop(socket, 12, c.GSO, c.GRO, c.PMTU, now)
+	l, _, e := newSharedLoop(socket, 12, c.GSO, c.GRO, c.PMTU, now)
 	if e != nil {
 		return nil, e
 	}
@@ -66,6 +66,12 @@ func (l *Loop) Dial(peer netip.AddrPort, cfg EstablishSettings, hooks LoopHooks,
 	sh := l.shared
 	if sh == nil || sh.client == nil || (cfg.MTU > basePayload && !sh.client.PMTU) {
 		return nil, recovery.ErrState
+	}
+	if fixed := sh.batch.ConnectedPeer(); fixed.IsValid() {
+		peer = netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
+		if peer != fixed {
+			return nil, recovery.ErrState
+		}
 	}
 	if len(sh.reserved) >= sh.client.MaxConnections {
 		return nil, ErrConnectionLimit

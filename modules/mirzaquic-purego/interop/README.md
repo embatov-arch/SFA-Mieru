@@ -109,3 +109,13 @@ shutdown; application batch histograms count the measured source only.
 Results distinguish actual accepted application batches, GSO grouping,
 GRO, syscall frequency and congestion/pacing rejection. Both variants run
 on one runner with GOMAXPROCS=1 and 2, rates 100–1000 Mbps, two repeats.
+
+### Stage 21A: connected dialer socket and TUIC authentication gate
+The client loop accepts an existing connected UDP socket (one session, fixed
+peer). No new network socket or descriptor duplication; caller retains socket
+lifetime and must not reconnect it. UDP sends omit msg_name for the connected
+peer and reject mismatched destinations. RX preserves fixed-peer identity.
+The existing external QUIC test job also tests the 50-byte TUIC v5 auth command
+using both TLS exporters independently, plus a batch of numbered DATAGRAMs and
+reverse DATAGRAM delivery. This is not yet a full TUIC server interoperability
+or sing-box/TUN/APK integration gate; the native outbound is unchanged.
