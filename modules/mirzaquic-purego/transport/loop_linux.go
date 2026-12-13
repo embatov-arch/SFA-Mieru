@@ -39,6 +39,7 @@ type Loop struct {
 	joined      []*loopMember
 	wakePrimary bool
 	wakeMembers []*loopMember
+	shared      *sharedSocket
 }
 
 type LoopStats struct {
@@ -177,6 +178,27 @@ func (l *Loop) Close() error {
 	if l.started {
 		return l.signalLocked()
 	}
+	if l.shared != nil {
+		pending := l.shared.pending
+		l.shared.pending = nil
+		clear(l.shared.reserved)
+		for _, m := range pending {
+			m.closed = true
+		}
+		l.wakeMembers = nil
+		l.closeFDs()
+		l.finished = true
+		// The lifetime lock must not surround application release callbacks.
+		l.life.Unlock()
+		defer l.life.Lock()
+		for _, m := range pending {
+			m.q.Close(ErrLoopClosed)
+			if m.h.Closed != nil {
+				m.h.Closed(ErrLoopClosed)
+			}
+		}
+		return nil
+	}
 	if l.ownsUnrunSession && l.q != nil {
 		l.q.Close(nil)
 	}
@@ -273,7 +295,7 @@ func (l *Loop) Run(ctx context.Context, h LoopHooks) (err error) {
 		l.life.Unlock()
 		return ErrLoopStarted
 	}
-	if l.q == nil {
+	if l.q == nil && l.shared == nil {
 		l.life.Unlock()
 		return recovery.ErrState
 	}

@@ -478,12 +478,28 @@ func (q *Session) Receive(now time.Duration) (int, error) {
 		return 0, e
 	}
 	n, e := q.s.r.Receive(now, true, true, func(p netbatch.Packet) bool { return p.Peer == q.s.peer }, q.s.Notify, q.Handle)
+	return q.finishReceive(n, e, now)
+}
+
+// receivePacket is used only by the owner after shared-socket CID/path routing.
+// The borrowed packet is decrypted and consumed synchronously, never queued.
+func (q *Session) receivePacket(p netbatch.Packet, now time.Duration) (int, error) {
+	if e := q.check(now); e != nil {
+		return 0, e
+	}
+	if p.Peer != q.s.peer {
+		return 0, nil
+	}
+	n, e := q.s.r.datagramECN(p.Data, p.ECN, now, true, true, q.s.Notify, q.Handle)
+	return q.finishReceive(n, e, now)
+}
+func (q *Session) finishReceive(n int, e error, now time.Duration) (int, error) {
 	q.s.applyPathMTU()
 	if n > 0 {
 		q.lastActivity = now
 		q.sentSinceReceive = false
 	}
-	if e != nil && !errors.Is(e, syscall.EAGAIN) {
+	if e != nil && !wouldBlock(e) {
 		q.Close(e)
 	}
 	return n, e

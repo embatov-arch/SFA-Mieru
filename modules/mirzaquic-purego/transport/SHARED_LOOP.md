@@ -20,3 +20,23 @@ and static membership established before Run. Shared UDP CID demultiplexing,
 connection admission/removal while running, shared receive slabs and server
 scale measurements are still to be implemented. Handshake is unchanged apart
 from sharing the poll/counter helpers; no production sing-box/Android changes.
+
+## Stage 18B: confirmed connections on one UDP socket
+
+`NewSharedLoop` creates a single native batch and readiness group. `Attach`
+transfers a confirmed session using that exact batch, before or during Run;
+`SharedSession.Close` retires it on the owner and `Wake` targets it. CID length
+is fixed for short headers. Duplicate CIDs are rejected; unknown CIDs and
+mismatched source addresses are ignored. The routing lookup uses inline CID
+metadata, not a copied packet. Each GRO-split datagram is authenticated and
+consumed synchronously through the existing receiver and session accounting.
+One shared EPOLLOUT interest covers only blocked members. Empty shared loops
+sleep in epoll until admission, cancellation or real socket readiness.
+
+This mode deliberately admits only confirmed sessions (no live migration of
+existing sockets). The test hands off already-confirmed TLS peers to exercise
+real shared UDP routing; production admission of unknown Initial packets on
+the shared socket, CID rotation and path migration are not implemented here.
+Per-session TX ownership, recovery and congestion state remain independent;
+the receive slab and native I/O descriptors are shared. No new payload queue,
+per-connection timer or worker. The existing distinct-socket API is retained.

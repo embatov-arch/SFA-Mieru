@@ -6,8 +6,10 @@ import (
 	"container/heap"
 	"context"
 	"errors"
+	"mirzaquic/purego/netbatch"
 	"mirzaquic/purego/recovery"
 	"net"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -25,6 +27,9 @@ type loopMember struct {
 	ready, closed, wakePending       bool
 	due                              time.Duration
 	index                            int
+	shared                           bool
+	cid                              cidKey
+	retire                           atomic.Bool
 }
 
 // Join transfers a confirmed, not-yet-run Loop into l's descriptor set. Both
@@ -43,7 +48,7 @@ func (l *Loop) Join(other *Loop, h LoopHooks) (func() error, error) {
 		return nil, recovery.ErrState
 	}
 	defer other.life.Unlock()
-	if l.started || l.finished || l.q == nil || other.started || other.finished || other.q == nil || other.q.closed != nil || len(other.joined) != 0 || l.fd == other.fd || l.q == other.q {
+	if l.shared != nil || other.shared != nil || l.started || l.finished || l.q == nil || other.started || other.finished || other.q == nil || other.q.closed != nil || len(other.joined) != 0 || l.fd == other.fd || l.q == other.q {
 		return nil, recovery.ErrState
 	}
 	for _, m := range l.joined {
@@ -66,7 +71,7 @@ func (l *Loop) Join(other *Loop, h LoopHooks) (func() error, error) {
 func (l *Loop) wakeMember(m *loopMember) error {
 	l.life.Lock()
 	defer l.life.Unlock()
-	if l.finished || m.closed {
+	if l.finished || l.stopping.Load() || m.closed {
 		return ErrLoopClosed
 	}
 	if !m.wakePending {
@@ -113,6 +118,9 @@ func (h *deadlineHeap) schedule(m *loopMember, at time.Duration) {
 // for this socket. No worker, per-session timer or copied payload is created.
 func (l *Loop) step(m *loopMember) (time.Duration, error) {
 	q, h := m.q, m.h
+	if m.retire.Load() {
+		return recovery.NoTime, ErrSessionClosed
+	}
 	now := l.now()
 	if e := q.check(now); e != nil {
 		return recovery.NoTime, e
@@ -157,8 +165,10 @@ func (l *Loop) step(m *loopMember) (time.Duration, error) {
 	if m.blocked {
 		reliableBlock = SocketBackpressure
 	}
-	if e := l.setSocketWritable(m.fd, &m.writeInterest, m.blocked); e != nil {
-		return recovery.NoTime, e
+	if !m.shared {
+		if e := l.setSocketWritable(m.fd, &m.writeInterest, m.blocked); e != nil {
+			return recovery.NoTime, e
+		}
 	}
 	now = l.now()
 	at := q.Deadline(now, reliableBlock)
@@ -173,14 +183,13 @@ func (l *Loop) step(m *loopMember) (time.Duration, error) {
 }
 
 func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
-	primary := &loopMember{q: l.q, socket: l.socket, fd: l.fd, h: h, index: -1, writeInterest: l.writeInterest}
-	members := make([]*loopMember, 0, 1+len(l.joined))
-	members = append(members, primary)
-	members = append(members, l.joined...)
-	active := len(members)
-	byFD := make(map[int]*loopMember, active)
-	deadlines := make(deadlineHeap, 0, active)
-	ready := make([]*loopMember, 0, active)
+	shared := l.shared
+	var primary *loopMember
+	byFD := make(map[int]*loopMember, 1+len(l.joined))
+	byCID := make(map[cidKey]*loopMember)
+	blocked := make(map[*loopMember]struct{}) // only members waiting for shared EPOLLOUT
+	deadlines := make(deadlineHeap, 0, 1+len(l.joined))
+	ready := make([]*loopMember, 0, 1+len(l.joined))
 	mark := func(m *loopMember) {
 		if m == nil || m.closed || m.ready {
 			return
@@ -189,9 +198,24 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 		m.ready = true
 		ready = append(ready, m)
 	}
-	for _, m := range members {
-		byFD[m.fd] = m
-		mark(m)
+	if shared == nil {
+		primary = &loopMember{q: l.q, socket: l.socket, fd: l.fd, h: h, index: -1, writeInterest: l.writeInterest}
+		byFD[primary.fd] = primary
+		mark(primary)
+		for _, m := range l.joined {
+			byFD[m.fd] = m
+			mark(m)
+		}
+	}
+	takePending := func() []*loopMember {
+		if shared == nil {
+			return nil
+		}
+		l.life.Lock()
+		pending := shared.pending
+		shared.pending = nil
+		l.life.Unlock()
+		return pending
 	}
 	closeMember := func(m *loopMember, reason error) {
 		l.life.Lock()
@@ -200,11 +224,18 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 			return
 		}
 		m.closed = true
+		if m.shared {
+			delete(shared.reserved, m.cid)
+		}
 		l.life.Unlock()
 		deadlines.remove(m)
-		delete(byFD, m.fd)
-		_ = syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_DEL, m.fd, nil)
-		active--
+		if m.shared {
+			delete(byCID, m.cid)
+			delete(blocked, m)
+		} else {
+			delete(byFD, m.fd)
+			_ = syscall.EpollCtl(l.ep, syscall.EPOLL_CTL_DEL, m.fd, nil)
+		}
 		m.q.Close(reason)
 		if m.h.Closed != nil {
 			m.h.Closed(reason)
@@ -213,7 +244,14 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 	stop := context.AfterFunc(ctx, func() { _ = l.Wake() })
 	defer func() {
 		stop()
-		for _, m := range members {
+		l.stopping.Store(true)
+		for _, m := range byFD {
+			closeMember(m, err)
+		}
+		for _, m := range byCID {
+			closeMember(m, err)
+		}
+		for _, m := range takePending() {
 			closeMember(m, err)
 		}
 		l.life.Lock()
@@ -233,6 +271,10 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 			return ErrLoopClosed
 		}
 		l.stats.Iterations++
+		for _, m := range takePending() {
+			byCID[m.cid] = m
+			mark(m)
+		}
 		now := l.now()
 		for len(deadlines) > 0 && deadlines[0].due <= now {
 			mark(deadlines[0])
@@ -255,20 +297,37 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 				closeMember(m, e)
 				continue
 			}
+			if m.shared {
+				if m.blocked {
+					blocked[m] = struct{}{}
+				} else {
+					delete(blocked, m)
+				}
+			}
 			deadlines.schedule(m, at)
 		}
 		ready = ready[:0]
-		if active == 0 {
+		if shared == nil && len(byFD) == 0 {
 			return lastErr
+		}
+		if shared != nil {
+			if e := l.setWritable(len(blocked) > 0); e != nil {
+				return e
+			}
 		}
 		at := recovery.NoTime
 		if len(deadlines) > 0 {
 			at = deadlines[0].due
 		}
-		now = l.now()
-		n, e := l.poll(at, now, events[:])
+		n, e := l.poll(at, l.now(), events[:])
 		if e != nil {
 			return e
+		}
+		// A newly attached CID must be visible before processing UDP readiness,
+		// regardless of epoll's ordering of the socket and eventfd events.
+		for _, m := range takePending() {
+			byCID[m.cid] = m
+			mark(m)
 		}
 		for _, ev := range events[:n] {
 			fd := int(ev.Fd)
@@ -285,11 +344,56 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 					}
 					for i, m := range l.wakeMembers {
 						m.wakePending = false
-						mark(m)
+						// Newly attached members are marked when taken from pending.
+						if !m.shared || byCID[m.cid] == m {
+							mark(m)
+						}
 						l.wakeMembers[i] = nil
 					}
 					l.wakeMembers = l.wakeMembers[:0]
 					l.life.Unlock()
+				}
+				continue
+			}
+			if shared != nil && fd == l.fd {
+				if ev.Events&syscall.EPOLLHUP != 0 {
+					return errors.New("shared UDP socket hung up")
+				}
+				if ev.Events&(syscall.EPOLLIN|syscall.EPOLLERR) != 0 {
+					l.stats.ReadReady++
+					now = l.now()
+					// A single borrowed GRO-split batch is routed in place.
+					// Never call a member's socket Receive on this descriptor.
+					_, e := shared.batch.TryReceive(func(p netbatch.Packet) {
+						key, ok := destinationCID(p.Data, shared.cidLen)
+						if !ok {
+							return
+						}
+						m := byCID[key]
+						if m == nil || m.closed || m.retire.Load() || p.Peer != m.q.s.peer {
+							return
+						}
+						n, e := m.q.receivePacket(p, now)
+						if e != nil {
+							lastErr = e
+							closeMember(m, e)
+							return
+						}
+						if n > 0 {
+							mark(m)
+						}
+					})
+					if e != nil && !wouldBlock(e) {
+						return e
+					}
+				}
+				if ev.Events&(syscall.EPOLLOUT|syscall.EPOLLERR) != 0 && len(blocked) > 0 {
+					l.stats.WriteReady++
+					for m := range blocked {
+						m.blocked = false
+						mark(m)
+						delete(blocked, m)
+					}
 				}
 				continue
 			}
@@ -312,7 +416,7 @@ func (l *Loop) runSessions(ctx context.Context, h LoopHooks) (err error) {
 			}
 			mark(m)
 		}
-		if active == 0 {
+		if shared == nil && len(byFD) == 0 {
 			return lastErr
 		}
 	}
