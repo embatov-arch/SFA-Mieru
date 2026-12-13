@@ -153,7 +153,8 @@ type entry struct {
 }
 type packetSpace struct {
 	entries                           []entry
-	head, dead                        int
+	head, dead, lostEntries           int
+	nextRetire                        time.Duration
 	next, largestAck                  uint64
 	hasAck, discarded                 bool
 	flight, ccFlight, eliciting       uint64
@@ -184,10 +185,28 @@ func New(initialRTT, maxAckDelay time.Duration, maxUDP uint64) *Recovery {
 	}
 	return r
 }
+
+// ACK-only metadata is useful for RTT only while an older unresolved
+// ack-eliciting packet could be newly acknowledged in the same ACK. Tagged
+// packets and any in-flight (including padding) packet remain tracked.
+func (p Packet) disposableACK() bool {
+	return !p.InFlight && !p.AckEliciting && !p.ECT0 && p.Tag == 0 && p.Frame.Kind == 0
+}
+
 func (s *packetSpace) trim() {
-	for s.head < len(s.entries) && s.entries[s.head].state == terminal {
+	for s.head < len(s.entries) {
+		e := &s.entries[s.head]
+		if e.state == terminal {
+			s.dead--
+		} else if !e.p.disposableACK() {
+			break
+		} else if e.state == lost {
+			s.lostEntries--
+		}
+		// No earlier unresolved packet remains; this ACK-only prefix cannot
+		// supply an RTT sample for any future ACK of an eliciting packet.
+		*e = entry{}
 		s.head++
-		s.dead--
 	}
 	if s.head == len(s.entries) {
 		s.entries = s.entries[:0]
@@ -239,7 +258,11 @@ func (r *Recovery) Sent(sp Space, p Packet) error {
 	if p.ECT0 && sp == Application {
 		r.ecn.sent++
 	}
-	s.entries = append(s.entries, entry{p: p})
+	// Keep packet-number validation and lastSent even without a recovery entry.
+	// Never allocate an unbounded pure-ACK history on a receive-only connection.
+	if !p.disposableACK() || s.head < len(s.entries) {
+		s.entries = append(s.entries, entry{p: p})
+	}
 	if p.AckEliciting {
 		s.eliciting++
 		s.lastEliciting = p.Sent
@@ -341,6 +364,7 @@ func (r *Recovery) AckECN(sp Space, a wire.AckFrame, hasECN bool, now, ackDelay 
 			}
 			anyEliciting = anyEliciting || p.AckEliciting
 			if spurious {
+				s.lostEntries--
 				out.SpuriousPackets++
 				if p.InFlight && !p.PMTUProbe {
 					r.congestionLost--
@@ -441,6 +465,7 @@ func (r *Recovery) detect(sp Space, now time.Duration, out *Result, notify Notif
 		if s.largestAck-p.Number >= th || now >= deadline {
 			r.removeFlight(s, p)
 			e.state = lost
+			s.lostEntries++
 			if sp == Application && p.ECT0 {
 				r.ecn.lost++
 				if !r.ecn.capable && r.ecn.lost == r.ecn.sent {
@@ -553,6 +578,31 @@ func (r *Recovery) ProbeSent() {
 
 // RetireLost frees metadata after the caller's spurious-loss retention policy.
 // cutoff is a monotonic timestamp; this does not change bytes in flight.
+// RetireExpired runs on an already-awake confirmed connection. Retain loss
+// records for three unbacked-off PTO intervals for spurious-loss detection.
+// This affects metadata only; Lost already notified the reliable sender.
+// No timer, additional queue or new owner; at most one scan per PTO (>=1ms).
+func (r *Recovery) RetireExpired(sp Space, now time.Duration, notify Notify) error {
+	if sp >= spaceCount || now < 0 || now == NoTime {
+		return ErrState
+	}
+	s := &r.spaces[sp]
+	if s.discarded || s.lostEntries == 0 || now < s.nextRetire {
+		return nil
+	}
+	delay := time.Duration(0)
+	if sp == Application {
+		delay = r.MaxAckDelay
+	}
+	pto := max(Granularity, r.RTT.PTO(delay))
+	s.nextRetire = add(now, pto)
+	keep := mul(pto, 3)
+	if now < keep {
+		return nil
+	}
+	return r.RetireLost(sp, now-keep, notify)
+}
+
 func (r *Recovery) RetireLost(sp Space, cutoff time.Duration, notify Notify) error {
 	if sp >= spaceCount || cutoff < 0 {
 		return ErrState
@@ -561,6 +611,7 @@ func (r *Recovery) RetireLost(sp Space, cutoff time.Duration, notify Notify) err
 	for i := s.head; i < len(s.entries); i++ {
 		e := &s.entries[i]
 		if e.state == lost && e.lostAt <= cutoff {
+			s.lostEntries--
 			if e.p.InFlight && !e.p.PMTUProbe {
 				r.congestionLost--
 				r.lossConfirmed = r.congestionLost != 0

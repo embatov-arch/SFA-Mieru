@@ -544,6 +544,9 @@ func (q *Session) Flush(now time.Duration) (SendResult, error) {
 	if e := q.check(now); e != nil {
 		return SendResult{}, e
 	}
+	if e := q.s.e.rec.RetireExpired(recovery.Application, now, q.s.Notify); e != nil {
+		return SendResult{}, e
+	}
 	if e := q.ensureKeys(now); e != nil {
 		return SendResult{}, e
 	}

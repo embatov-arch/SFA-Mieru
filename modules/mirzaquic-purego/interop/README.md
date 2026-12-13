@@ -71,3 +71,18 @@ including drain, but exclude setup and shutdown. quic-go uses its public
 copying SendDatagram API while Mirza uses its synchronous batch API.
 GOMAXPROCS is not CPU affinity; this remains a loopback test, not a physical
 link, WAN impairment simulation or Android battery measurement.
+
+## Stage 20D: recovery metadata lifetime and CPU diagnostics
+
+A receive-only connection no longer appends an unbounded history of pure ACK
+packets when no earlier unresolved entry needs their RTT timestamps. Prefix
+retirement keeps useful mixed ACK/eliciting samples; packet numbers are still
+validated even if no recovery record exists. Confirmed sessions also retire
+lost metadata after a three-base-PTO retention window, on existing active
+flushes only, leaving reliable retransmission ownership and flight accounting
+unchanged. No periodic maintenance timer or new packet storage is introduced.
+The original Stage 20C rate matrix remains unchanged; only diagnostic loop
+counters (including setup) are logged after owner shutdown. The separate
+profile job measures CPU and cumulative allocated space at 100/300/1000
+Mbit/s, one and two P. Profile trials are not used as unprofiled benchmark
+samples. Any improvement in measured CPU or RSS remains to be demonstrated.

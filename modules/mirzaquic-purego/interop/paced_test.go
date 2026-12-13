@@ -113,6 +113,7 @@ type rateTrial struct {
 	wg          sync.WaitGroup
 	stopOnce    sync.Once
 	shutdown    func()
+	mirzaLoops  []*transport.Loop
 	begin, done chan struct{}
 	faults      chan error
 	start       time.Time
@@ -183,6 +184,7 @@ func (p *rateTrial) mirza() {
 		t.Fatal(e)
 	}
 	p.shutdown = func() { cl.Close(); sl.Close() }
+	p.mirzaLoops = []*transport.Loop{cl, sl}
 	p.launch(func() { p.fail(sl.Run(p.ctx, transport.LoopHooks{})) })
 	p.launch(func() { p.fail(cl.Run(p.ctx, transport.LoopHooks{})) })
 	var slab [64][perfPayload]byte
@@ -368,6 +370,14 @@ func TestPacedDatagram(t *testing.T) {
 	default:
 	}
 	p.stop()
+	for i, l := range p.mirzaLoops {
+		side := "client"
+		if i == 1 {
+			side = "server"
+		}
+		s := l.Stats() // owner has joined; no concurrent reads
+		t.Logf("MQLOOP side=%s waits=%d immediate=%d read=%d write=%d app=%d timer=%d arms=%d iterations=%d", side, s.Waits, s.ImmediateWaits, s.ReadReady, s.WriteReady, s.AppWake, s.TimerWake, s.TimerArms, s.Iterations)
+	}
 	select {
 	case e := <-p.faults:
 		t.Fatal(e)

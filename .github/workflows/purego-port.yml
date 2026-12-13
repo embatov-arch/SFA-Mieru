@@ -94,3 +94,26 @@ jobs:
         with:
           name: mirzaquic-paced-results
           path: modules/mirzaquic-purego/interop/paced-results/
+  profile-quic:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: modules/mirzaquic-purego/interop
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Fixed-rate CPU and allocation profiles
+        run: bash run-profile.sh
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mirzaquic-profile-results
+          path: modules/mirzaquic-purego/interop/profile-results/
