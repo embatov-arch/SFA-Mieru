@@ -1,0 +1,54 @@
+name: Stage16 final stock vs MirzaQUIC TCP UDP CPU RSS
+on:
+  push:
+    branches: [mirzaquic-final-bench-7debde9]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CGO_ENABLED: '0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          path: sing-box
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - name: Install local benchmark tools
+        run: |
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3 iproute2 openssl
+          iperf3 --version
+      - name: Build original and frozen MQTUN candidate without trace probes
+        run: bash ci/final-bench-build.sh
+      - name: Matched TCP QUIC STREAM and UDP QUIC DATAGRAM through TUIC and TUN
+        run: sudo env -u GOMAXPROCS PATH="$PATH" python3 ci/final-bench.py
+      - name: Keep partial failures and raw evidence
+        if: always()
+        run: |
+          if [ -d bench-results ]; then
+            sudo chown -R "$(id -u):$(id -g)" bench-results
+            if [ -f bench-results/errors.json ]; then cat bench-results/errors.json; fi
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: stage16-final-stock-vs-mirza
+          path: |
+            bench-results/**/*.json
+            bench-results/**/*.csv
+            bench-results/**/*.log
+            dist/*build-info.txt
+          if-no-files-found: warn
+          retention-days: 7
