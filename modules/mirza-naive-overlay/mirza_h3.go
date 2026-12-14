@@ -218,7 +218,7 @@ func (c *h3DataConn) ReadBuffer(b *buf.Buffer) error {
 // payload queue, congestion controller or network loop.
 type h3Session struct {
 	ctx                                   context.Context
-	cancel                                context.CancelFunc
+	cancel                                context.CancelCauseFunc
 	port                                  *transport.StreamPort
 	handle                                *transport.SharedSession
 	local, peer                           net.Addr
@@ -229,7 +229,7 @@ type h3Session struct {
 }
 
 func newH3Session(ctx context.Context, h *transport.SharedSession, local, peer net.Addr, server *Inbound) *h3Session {
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := context.WithCancelCause(ctx)
 	s := &h3Session{ctx: ctx, cancel: cancel, handle: h, local: local, peer: peer, server: server, peerSettings: make(chan struct{})}
 	if h != nil {
 		s.port = transport.NewStreamPort(h.Wake)
@@ -237,12 +237,34 @@ func newH3Session(ctx context.Context, h *transport.SharedSession, local, peer n
 	return s
 }
 func (s *h3Session) close() {
-	s.cancel()
+	s.fail(net.ErrClosed)
+}
+
+func (s *h3Session) fail(e error) {
+	if e == nil {
+		e = net.ErrClosed
+	}
+	if s.server != nil && s.ctx.Err() == nil && !errors.Is(e, net.ErrClosed) {
+		s.server.logger.Warn("MirzaQUIC H3 session: ", e)
+	}
+	s.cancel(e)
 	if s.handle != nil {
 		_ = s.handle.Close()
 	}
 }
-func (s *h3Session) shutdown(e error) { s.cancel(); s.port.Shutdown(e) }
+
+func (s *h3Session) shutdown(e error) {
+	if e == nil {
+		e = net.ErrClosed
+	}
+	if s.server != nil && s.ctx.Err() == nil {
+		s.server.logger.Warn("MirzaQUIC H3 transport closed: ", e)
+	}
+	s.cancel(e)
+	if s.port != nil {
+		s.port.Shutdown(context.Cause(s.ctx))
+	}
+}
 func (s *h3Session) hooks() transport.LoopHooks {
 	return transport.LoopHooks{Work: func(q *transport.Session, _ time.Duration) error { return s.port.Service(q) }, Closed: s.shutdown}
 }
@@ -279,7 +301,7 @@ func (s *h3Session) readUni(id uint64) {
 	r := h3UniReader{s, int64(id)}
 	kind, e := h3ReadVar(r)
 	if e != nil {
-		s.close()
+		s.fail(fmt.Errorf("read H3 stream type: %w", e))
 		return
 	}
 	s.mu.Lock()
@@ -297,7 +319,7 @@ func (s *h3Session) readUni(id uint64) {
 	}
 	s.mu.Unlock()
 	if dup || kind == 1 {
-		s.close()
+		s.fail(fmt.Errorf("invalid H3 stream type: %d", kind))
 		return
 	}
 	if kind != 0 {
@@ -314,8 +336,12 @@ func (s *h3Session) readUni(id uint64) {
 		return
 	}
 	t, n, e := h3Frame(r)
-	if e != nil || t != 4 || n > h3FieldBudget {
-		s.close()
+	if e != nil {
+		s.fail(fmt.Errorf("read peer SETTINGS: %w", e))
+		return
+	}
+	if t != 4 || n > h3FieldBudget {
+		s.fail(fmt.Errorf("invalid peer SETTINGS frame: type=%d size=%d", t, n))
 		return
 	}
 	b := make([]byte, int(n))
@@ -337,6 +363,15 @@ func (s *h3Session) readUni(id uint64) {
 			return
 		}
 		seen[k] = true
+	}
+	// The client sends SETTINGS only after QUIC confirmation.
+	// In the paired MirzaQUIC profile this prevents early
+	// server STREAM frames from racing HANDSHAKE_DONE.
+	if s.server != nil {
+		if e := s.openControl(s.ctx); e != nil {
+			s.fail(fmt.Errorf("send server SETTINGS: %w", e))
+			return
+		}
 	}
 	close(s.peerSettings)
 	for {
@@ -409,7 +444,7 @@ func (s *h3Session) dial(ctx context.Context, dst M.Socksaddr, user, password st
 	select {
 	case <-s.peerSettings:
 	case <-s.ctx.Done():
-		return nil, net.ErrClosed
+		return nil, context.Cause(s.ctx)
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
@@ -631,13 +666,13 @@ func (c *h3Client) open(ctx context.Context) (*h3Session, error) {
 	peer, yes := sock.RemoteAddr().(*net.UDPAddr)
 	if !yes {
 		_ = loop.Close()
-		s.cancel()
+		s.cancel(net.ErrClosed)
 		return nil, errors.New("invalid UDP peer")
 	}
 	h, e := loop.Dial(peer.AddrPort(), cfg, hooks, func(_ transport.HandshakeInfo, _ *transport.SharedSession) error { close(ready); return nil })
 	if e != nil {
 		_ = loop.Close()
-		s.cancel()
+		s.cancel(net.ErrClosed)
 		return nil, e
 	}
 	s.handle = h
@@ -650,10 +685,11 @@ func (c *h3Client) open(ctx context.Context) (*h3Session, error) {
 		s.close()
 		return nil, ctx.Err()
 	case <-s.ctx.Done():
-		return nil, net.ErrClosed
+		return nil, context.Cause(s.ctx)
 	}
 	if e = s.openControl(ctx); e != nil {
-		s.close()
+		e = fmt.Errorf("send client SETTINGS: %w", e)
+		s.fail(e)
 		return nil, e
 	}
 	return s, nil

@@ -58,11 +58,6 @@ func init() {
 		origin := time.Now()
 		loop, e := transport.NewServerLoop(socket, transport.ServerSettings{Establish: cfg, MaxConnections: 256, Accepted: func(info transport.HandshakeInfo, h *transport.SharedSession) (transport.SessionCallbacks, transport.LoopHooks, error) {
 			s := newH3Session(ctx, h, socket.LocalAddr(), net.UDPAddrFromAddrPort(info.Peer), n)
-			go func() {
-				if e := s.openControl(s.ctx); e != nil {
-					s.close()
-				}
-			}()
 			return s.callbacks(), s.hooks(), nil
 		}}, func() time.Duration { return time.Since(origin) })
 		if e != nil {
