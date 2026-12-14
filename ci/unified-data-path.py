@@ -38,7 +38,8 @@ import (
 // No timer, additional payload storage or independent congestion state.
 type AdmissionLedger struct {
  mu sync.Mutex
- current,next,stream,datagram,peak uint64
+ current,next,stream,datagram,reading,peak uint64
+ readGroups,readBytes uint64
  updates,zero,streamRes,datagramRes,grantChanges,budgetChanges uint64
  freeSnapshot atomic.Uint64
 }
@@ -52,7 +53,8 @@ func(a *AdmissionLedger) freeLocked()uint64{
  limit:=a.current+a.next
  if a.stream>=limit{return 0}
  if a.datagram>=limit-a.stream{return 0}
- return limit-a.stream-a.datagram
+ free:=limit-a.stream-a.datagram
+ if a.reading>=free{return 0};return free-a.reading
 }
 func(a *AdmissionLedger) update(current,next,stream uint64){
  a.mu.Lock();defer a.mu.Unlock()
@@ -61,7 +63,7 @@ func(a *AdmissionLedger) update(current,next,stream uint64){
  if a.current!=current||a.next!=next{a.grantChanges++}
  a.budgetChanges++
  a.current,a.next,a.stream=current,next,stream
- a.peak=max(a.peak,a.stream+a.datagram)
+ a.peak=max(a.peak,a.stream+a.datagram+a.reading)
  a.publishFreeLocked()
 }
 func(a *AdmissionLedger) publishFreeLocked(){a.freeSnapshot.Store(a.freeLocked())}
@@ -69,7 +71,7 @@ func(a *AdmissionLedger) publishFreeLocked(){a.freeSnapshot.Store(a.freeLocked()
 func(a *AdmissionLedger) Available()uint64{return a.freeSnapshot.Load()}
 func(a *AdmissionLedger) reserveStream(n uint64)uint64{
  a.mu.Lock();defer a.mu.Unlock()
- n=min(n,a.freeLocked());if n!=0{a.stream+=n;a.streamRes++;a.peak=max(a.peak,a.stream+a.datagram);a.publishFreeLocked()};return n
+ n=min(n,a.freeLocked());if n!=0{a.stream+=n;a.streamRes++;a.peak=max(a.peak,a.stream+a.datagram+a.reading);a.publishFreeLocked()};return n
 }
 func(a *AdmissionLedger) releaseStream(n uint64){
  a.mu.Lock();defer a.mu.Unlock();if n>a.stream{panic("stream grant accounting")};a.stream-=n;a.publishFreeLocked()
@@ -79,20 +81,49 @@ func(a *AdmissionLedger) ReserveDatagram(n uint64,atomicPayload bool)bool{
  free:=a.freeLocked()
  // One indivisible application datagram may need several wire fragments.
  // It cannot enter on a zero grant or when another payload is staged.
- if n==0||free==0||n>free&&(!atomicPayload||a.stream!=0||a.datagram!=0||n>uint64(congestion.GroupMemorySafety)){return false}
- a.datagram+=n;a.datagramRes++;a.peak=max(a.peak,a.stream+a.datagram);a.publishFreeLocked();return true
+ if n==0||free==0||n>free&&(!atomicPayload||a.stream!=0||a.datagram!=0||a.reading!=0||n>uint64(congestion.GroupMemorySafety)){return false}
+ a.datagram+=n;a.datagramRes++;a.peak=max(a.peak,a.stream+a.datagram+a.reading);a.publishFreeLocked();return true
 }
 // Reserve an entire prefix under one lock, rather than one lock per packet.
 // The callback owns existing ring descriptors and returns the total charge.
 func(a *AdmissionLedger) ReserveDatagramGroup(prepare func(uint64,bool)uint64)uint64{
  a.mu.Lock();defer a.mu.Unlock();free:=a.freeLocked();if free==0{return 0}
- atomicPayload:=a.stream==0&&a.datagram==0
+ atomicPayload:=a.stream==0&&a.datagram==0&&a.reading==0
  n:=prepare(free,atomicPayload)
  if n>free&&(!atomicPayload||n>uint64(congestion.GroupMemorySafety)){panic("datagram group overcommit")}
- if n!=0{a.datagram+=n;a.datagramRes++;a.peak=max(a.peak,a.stream+a.datagram);a.publishFreeLocked()};return n
+ if n!=0{a.datagram+=n;a.datagramRes++;a.peak=max(a.peak,a.stream+a.datagram+a.reading);a.publishFreeLocked()};return n
 }
 func(a *AdmissionLedger) ReleaseDatagram(n uint64){
  a.mu.Lock();defer a.mu.Unlock();if n>a.datagram{panic("datagram grant accounting")};a.datagram-=n;a.publishFreeLocked()
+}
+// A ticket is granted only for bytes already reported ready by the source.
+// It does not reserve the QUIC flight window for an indefinitely idle socket.
+// After a grant shrink, previously reserved reliable bytes may still commit.
+// Unused bytes are returned on EOF, short read, error or cancellation.
+type ReadTicket struct {
+ ledger *AdmissionLedger
+ limit,remaining uint64
+}
+func(a *AdmissionLedger) reserveRead(maximum uint64)*ReadTicket{
+ a.mu.Lock();defer a.mu.Unlock()
+ n:=min(maximum,a.freeLocked());if n==0{return nil}
+ a.reading+=n;a.readGroups++;a.readBytes+=n
+ a.peak=max(a.peak,a.stream+a.datagram+a.reading);a.publishFreeLocked()
+ return &ReadTicket{ledger:a,limit:n,remaining:n}
+}
+func(t *ReadTicket) Limit()int{return int(t.limit)}
+func(t *ReadTicket) Trim(n uint64){
+ a:=t.ledger;a.mu.Lock();defer a.mu.Unlock()
+ if n>=t.remaining{return};a.reading-=t.remaining-n;t.remaining=n;a.publishFreeLocked()
+}
+func(t *ReadTicket) Cancel(){if t!=nil{t.Trim(0)}}
+func(t *ReadTicket) consume(a *AdmissionLedger,n uint64)bool{
+ if t.ledger!=a{return false};a.mu.Lock();defer a.mu.Unlock()
+ if n>t.remaining{return false};t.remaining-=n;a.reading-=n;a.stream+=n;a.streamRes++;a.publishFreeLocked();return true
+}
+func(t *ReadTicket) restore(n uint64){
+ a:=t.ledger;a.mu.Lock();defer a.mu.Unlock()
+ a.stream-=n;a.reading+=n;t.remaining+=n;a.publishFreeLocked()
 }
 func(q *Session) pendingStreamBytes()uint64{return q.s.pendingFresh}
 func GroupAdmissionEnabled()bool{return congestion.ControllerGroups}
@@ -111,7 +142,7 @@ var reportGroupGrant=os.Getenv("MQ_GRANT_SUMMARY")=="1"
 func(q *Session) reportGroupAdmission(){
  if !reportGroupGrant{return}
  a:=&q.groupAdmission;a.mu.Lock();defer a.mu.Unlock()
- fmt.Fprintf(os.Stderr,"MQGROUP_GRANT current=%d next=%d pending_stream=%d pending_datagram=%d peak_staged=%d updates=%d grant_changes=%d budget_changes=%d zero=%d stream_reservations=%d datagram_reservations=%d stream_groups=%d stream_packets=%d stream_max_group=%d datagram_groups=%d datagram_packets=%d datagram_max_group=%d quic_declared_lost=%d quic_spurious_ack=%d\n",a.current,a.next,a.stream,a.datagram,a.peak,a.updates,a.grantChanges,a.budgetChanges,a.zero,a.streamRes,a.datagramRes,q.s.streamGroups,q.s.streamPackets,q.s.streamMaxGroup,q.s.datagramGroups,q.s.datagramPackets,q.s.datagramMaxGroup,q.s.declaredLost,q.s.spuriousAck)
+ fmt.Fprintf(os.Stderr,"MQGROUP_GRANT current=%d next=%d pending_stream=%d pending_datagram=%d pending_read=%d read_groups=%d read_bytes=%d peak_staged=%d tx_storage_peak=%d group_owned_bytes=%d group_copied_bytes=%d updates=%d grant_changes=%d budget_changes=%d zero=%d stream_reservations=%d datagram_reservations=%d stream_groups=%d stream_packets=%d stream_max_group=%d datagram_groups=%d datagram_packets=%d datagram_max_group=%d quic_declared_lost=%d quic_spurious_ack=%d\n",a.current,a.next,a.stream,a.datagram,a.reading,a.readGroups,a.readBytes,a.peak,q.s.groupStoragePeak,q.s.groupOwnedBytes,q.s.groupCopiedBytes,a.updates,a.grantChanges,a.budgetChanges,a.zero,a.streamRes,a.datagramRes,q.s.streamGroups,q.s.streamPackets,q.s.streamMaxGroup,q.s.datagramGroups,q.s.datagramPackets,q.s.datagramMaxGroup,q.s.declaredLost,q.s.spuriousAck)
 }
 ''')
 p=T/'session_linux.go'
@@ -164,7 +195,7 @@ edit(p,'free := r.credit - r.used','free := r.credit - r.used\n if r.ledger!=nil
 # MTU-sized slots: tiny STREAM tails do not inflate the slab.
 p=T/'send_linux.go'
 edit(p,'func (s *Sender) Notify(ev recovery.Event) {','func (s *Sender) Notify(ev recovery.Event) {\n if reportGroupGrant&&ev.Space==recovery.Application{if ev.Kind==recovery.Lost&&ev.Packet.InFlight{s.declaredLost++};if ev.Kind==recovery.Acked&&ev.Spurious{s.spuriousAck++}}')
-edit(p,'type Sender struct {','type Sender struct {\n streamGroups,streamPackets,streamMaxGroup,datagramGroups,datagramPackets,datagramMaxGroup,declaredLost,spuriousAck uint64')
+edit(p,'type Sender struct {','type Sender struct {\n streamGroups,streamPackets,streamMaxGroup,datagramGroups,datagramPackets,datagramMaxGroup,declaredLost,spuriousAck uint64\n groupStoragePeak,groupOwnedBytes,groupCopiedBytes uint64')
 anchor='func (s *Sender) flushSource('
 assert get(p).count(anchor)==1
 files[p]=get(p).replace(anchor,r'''// Reserve the group slab once before constructing packets. Its capacity is
@@ -252,23 +283,47 @@ p=F/'copy.go'
 edit(p,'func copyExtended(session *CopySession, destination N.ExtendedWriter, source N.ExtendedReader) (n int64, err error) {','''func copyExtended(session *CopySession, destination N.ExtendedWriter, source N.ExtendedReader) (n int64, err error) {
  if grant,ok:=destination.(interface{MQStreamReadGrant(int)(int,error);MQStreamGrantEnabled()bool});ok&&grant.MQStreamGrantEnabled(){return copyGrantedStream(session,destination,source,grant)}''')
 files[p]=get(p)+r'''
-// Logical QUIC groups may contain several pooled reads. The pool size is
-// only physical storage granularity; it does not set a pacing quantum.
+// Ready extent is not a rate policy. It prevents holding a grant while
+// waiting for a source to produce bytes. Native socket and TUN sources use
+// the same group writer. Unsupported or idle sources retain a safe one-read
+// fallback: no reservation of the entire connection while waiting for input.
 func copyGrantedStream(session *CopySession,destination N.ExtendedWriter,source N.ExtendedReader,grant interface{MQStreamReadGrant(int)(int,error)})(n int64,err error){
  options:=session.options.ReadWaitOptions
- maximum:=max(1,buf.MaxPooledBufferSize-options.FrontHeadroom-options.RearHeadroom)
+ pooled:=max(1,buf.MaxPooledBufferSize-options.FrontHeadroom-options.RearHeadroom)
+ group,groupOK:=destination.(interface{MQReserveReadyGroup(int)(N.MQReadyGroup,error)})
  first:=true
+ var blocks []*buf.Buffer
  for{
-  limit,e:=grant.MQStreamReadGrant(maximum);if e!=nil{return n,e};if limit<=0||limit>maximum{return n,io.ErrShortBuffer}
-  buffer:=options.NewBufferSize(limit)
-  size,readErr:=source.Read(buffer.FreeBytes()[:limit]);if size<0||size>limit{buffer.Release();return n,io.ErrShortBuffer}
-  if size>0{
-   buffer.Truncate(size);options.PostReturn(buffer)
-   if e=destination.WriteBuffer(buffer);e!=nil{if first{e=N.ReportHandshakeFailure(session.originSource,e)};return n,e}
-   n+=int64(size);if e=session.Transfer(int64(size));e!=nil{return n,e};first=false
-  }else{buffer.Release()}
+  ready:=mqReadyStreamBytes(session.source);if ready==0{ready=mqReadyStreamBytes(source)}
+  var ticket N.MQReadyGroup
+  var limit int
+  var e error
+  if groupOK&&ready>0{
+   ticket,e=group.MQReserveReadyGroup(ready);if e!=nil{return n,e};limit=ticket.Limit()
+  }else{limit,e=grant.MQStreamReadGrant(pooled);if e!=nil{return n,e}}
+  if limit<=0{if ticket!=nil{ticket.Cancel()};return n,io.ErrShortBuffer}
+  blocks=blocks[:0]
+  total:=0;var readErr error
+  for total<limit{
+   // Pooled is the storage granularity, NOT a logical group limit.
+   k:=min(pooled,limit-total);b:=options.NewBufferSize(k)
+   size,re:=source.Read(b.FreeBytes()[:k])
+   if size<0||size>k{b.Release();readErr=io.ErrShortBuffer;break}
+   if size>0{b.Truncate(size);options.PostReturn(b);blocks=append(blocks,b);total+=size}else{b.Release()}
+   if re!=nil{readErr=re;break}
+   if size==0{readErr=io.ErrNoProgress;break}
+   // Never wait to fill an advertised group. A short read ends this turn.
+   if size<k||ticket==nil{break}
+  }
+  if ticket!=nil{
+   if total>0{e=ticket.Submit(blocks)}else{ticket.Cancel()}
+  }else if total>0{
+   if w,ok:=destination.(interface{MQWriteReadyBlocks([]*buf.Buffer)error});ok{e=w.MQWriteReadyBlocks(blocks)}else{e=destination.WriteBuffer(blocks[0])}
+  }
+  clear(blocks)
+  if e!=nil{if first{e=N.ReportHandshakeFailure(session.originSource,e)};return n,e}
+  if total>0{n+=int64(total);if e=session.Transfer(int64(total));e!=nil{return n,e};first=false}
   if readErr!=nil{if errors.Is(readErr,io.EOF){return n,nil};return n,readErr}
-  if size==0{return n,io.ErrNoProgress}
  }
 }
 '''
@@ -440,14 +495,6 @@ func(c *GoConn) MQStreamReadyBytes()int{
  return int(min(available-tail,uint64(^uint(0)>>1)))
 }
 '''
-p=F/'copy.go'
-edit(p,'maximum:=max(1,buf.MaxPooledBufferSize-options.FrontHeadroom-options.RearHeadroom)\n first:=true\n for{','''pooled:=max(1,buf.MaxPooledBufferSize-options.FrontHeadroom-options.RearHeadroom)
- ready,hasReady:=session.source.(interface{MQStreamReadyBytes()int})
- if !hasReady{ready,hasReady=source.(interface{MQStreamReadyBytes()int})}
- first:=true
- for{
-  maximum:=pooled
-  if hasReady{maximum=max(maximum,ready.MQStreamReadyBytes())}''')
 # These tests run with the actual core in CI; they cover both skip accounting
 # and fresh bytes across writes, partial send, abort and direct commits.
 new(T/'group_efficiency_test.go',r'''//go:build linux && (amd64 || arm64)
@@ -477,6 +524,225 @@ func TestGroupAdmissionFreshAccounting(t *testing.T){
  if e:=q.Write(4,nil,true,nil);e!=nil||q.pendingStreamBytes()!=0{t.Fatal(e,q.pendingStreamBytes())}
 }
 ''')
+
+# Explicit ownership interface in sing, with no transport dependency.
+new(ROOT/'trace-deps/sing/common/network/mq_ready_group.go',r'''package network
+import "github.com/sagernet/sing/common/buf"
+// Only the selected transport may reserve this ticket. Submit consumes all
+// supplied buffers even on failure. Cancel returns unused read credit.
+type MQReadyGroup interface {
+ Limit() int
+ Submit([]*buf.Buffer) error
+ Cancel()
+}
+''')
+# TCP socket ready extent; no extra worker, wait-to-fill or fixed group size.
+# A zero/unknown extent uses the original bounded blocking read, not a held
+# ticket. Only unwrap already selected native TCP sources; no TLS bypass.
+new(F/'mq_ready_linux.go',r'''//go:build linux
+package bufio
+import(
+ "net"
+ "golang.org/x/sys/unix"
+)
+func mqReadyStreamBytes(source any)int{
+ if ready,ok:=source.(interface{MQStreamReadyBytes()int});ok{return max(0,ready.MQStreamReadyBytes())}
+ if tcp,ok:=source.(*net.TCPConn);ok{
+  raw,e:=tcp.SyscallConn();if e!=nil{return 0};n:=0
+  e=raw.Control(func(fd uintptr){v,x:=unix.IoctlGetInt(int(fd),unix.TIOCINQ);if x==nil{n=max(0,v)}})
+  if e==nil{return n}
+ };return 0
+}
+''')
+new(F/'mq_ready_other.go',r'''//go:build !linux
+package bufio
+func mqReadyStreamBytes(source any)int{
+ if ready,ok:=source.(interface{MQStreamReadyBytes()int});ok{return max(0,ready.MQStreamReadyBytes())};return 0
+}
+''')
+# Charge actual storage (one physical block, not a shortened slice). On a
+# partial grant/flow window, copy only the accepted prefix as a fallback.
+# This avoids sharing a physical allocation across independently charged TX
+# blocks and avoids undercharging the remaining backing storage.
+p=ROOT/'modules/mirzaquic-purego/stream/tx.go'
+edit(p,'release func([]byte)\n}', 'release func([]byte)\n charge uint64\n}')
+edit(p,'func (t *TX) Commit(data []byte, fin bool, release func([]byte)) error {','''func (t *TX) Commit(data []byte, fin bool, release func([]byte)) error {
+ return t.CommitSized(data,fin,release,uint64(cap(data)))
+}
+func (t *TX) CommitSized(data []byte, fin bool, release func([]byte),charge uint64) error {
+ if charge<uint64(cap(data)){return wire.ErrInvalid}''')
+edit(p,'t.budget.reserve(uint64(cap(data)))','t.budget.reserve(charge)')
+edit(p,'owned{t.sent, data, release}','owned{offset:t.sent,data:data,release:release,charge:charge}')
+edit(p,'t.budget.release(uint64(cap(o.data)))','t.budget.release(o.charge)')
+p=T/'session_linux.go'
+files[p]=get(p)+r'''
+func(q *Session) WriteSized(id uint64,b []byte,release func([]byte),charge uint64)error{
+ if q.closed!=nil{return q.closed};t:=q.streams[id]
+ if t==nil||t.tx==nil||t.released{return ErrStreamState}
+ if e:=t.tx.CommitSized(b,false,release,charge);e!=nil{return e}
+ q.s.pendingFresh+=uint64(len(b));if reportGroupGrant{q.s.groupStoragePeak=max(q.s.groupStoragePeak,q.txBudget.Used())};return nil
+}
+'''
+p=T/'stream_port_linux.go'
+files[p]=get(p)+r'''
+// A single owner call for an entire group, unless flow control or storage
+// requires waiting for a later owner turn. No extra packet queue.
+type OwnedStreamBlock struct{Data []byte;Charge uint64;Release func()}
+func(c *StreamPort) AcquireReadGroup(ctx context.Context,id int64,maximum int)(*ReadTicket,error){
+ if maximum<=0{return nil,stream.ErrBlocked};var ticket *ReadTicket
+ e:=c.call(ctx,func(q *Session)error{
+  n,e:=q.WriteAvailable(uint64(id));if e!=nil{return e}
+  ticket=q.groupAdmission.reserveRead(min(n,uint64(maximum)));if ticket==nil{return stream.ErrBlocked};return nil
+ });if e!=nil{if ticket!=nil{ticket.Cancel()};return nil,e};return ticket,nil
+}
+func(c *StreamPort) WriteReadGroup(ctx context.Context,id int64,ticket *ReadTicket,blocks []OwnedStreamBlock)(int,error){
+ if ticket!=nil{defer ticket.Cancel()}
+ defer func(){for i:=range blocks{if blocks[i].Release!=nil{blocks[i].Release();blocks[i].Release=nil}}}()
+ var requested uint64;for _,b:=range blocks{requested+=uint64(len(b.Data))}
+ if ticket!=nil{if requested>uint64(ticket.Limit()){return 0,stream.ErrFlowControl};ticket.Trim(requested)}
+ total,part,off:=0,0,0
+ for part<len(blocks){
+  e:=c.call(ctx,func(q *Session)error{
+   start:=total
+   for part<len(blocks){
+    b:=&blocks[part];if off==len(b.Data){if b.Release!=nil{b.Release();b.Release=nil};part++;off=0;continue}
+    available,e:=q.WriteAvailable(uint64(id));if e!=nil{return e}
+    k:=int(min(uint64(len(b.Data)-off),available))
+    if ticket==nil{available,e=q.ReserveStreamWrite(uint64(id),uint64(k));if e!=nil{return e};k=int(available)}
+    if k==0{if total!=start{return nil};return stream.ErrBlocked}
+    data:=b.Data[off:off+k:off+k];charge:=uint64(k);var release func([]byte)
+    transfer:=k==len(b.Data)-off&&b.Release!=nil&&b.Charge<=q.txBudget.Available()
+    if transfer{charge=b.Charge;free:=b.Release;release=func([]byte){free()}}else{copyData:=make([]byte,k);copy(copyData,data);data=copyData}
+    if ticket!=nil&&!ticket.consume(&q.groupAdmission,uint64(k)){return stream.ErrFlowControl}
+    if e=q.WriteSized(uint64(id),data,release,charge);e!=nil{if ticket!=nil{ticket.restore(uint64(k))}else{q.ReleaseStreamWrite(uint64(k))};if total!=start&&errors.Is(e,stream.ErrBlocked){return nil};return e}
+    if reportGroupGrant{if transfer{q.s.groupOwnedBytes+=uint64(k)}else{q.s.groupCopiedBytes+=uint64(k)}}
+    if transfer{b.Release=nil};off+=k;total+=k
+   };return nil
+  });if e!=nil{return total,e}
+ };return total,nil
+}
+'''
+p=C/'stream_linux.go'
+files[p]=get(p)+r'''
+type readyReadGroup struct{s *StreamConn;t *transport.ReadTicket}
+func(g *readyReadGroup) Limit()int{return g.t.Limit()}
+func(g *readyReadGroup) Cancel(){g.t.Cancel()}
+func(s *StreamConn) MQReserveReadyGroup(maximum int)(N.MQReadyGroup,error){
+ ctx,done:=s.wd.Begin(s.wctx);defer done()
+ t,e:=s.port.AcquireReadGroup(ctx,s.id,maximum);if e!=nil{return nil,OperationError(ctx,e)}
+ return &readyReadGroup{s:s,t:t},nil
+}
+func(g *readyReadGroup) Submit(buffers []*buf.Buffer)error{defer g.Cancel();return g.s.submitReadyBlocks(g.t,buffers)}
+func(s *StreamConn) MQWriteReadyBlocks(buffers []*buf.Buffer)error{return s.submitReadyBlocks(nil,buffers)}
+func(s *StreamConn) submitReadyBlocks(t *transport.ReadTicket,buffers []*buf.Buffer)error{
+ s.wmu.Lock();defer s.wmu.Unlock()
+ if s.writeClosed{for _,b:=range buffers{b.Release()};return net.ErrClosed}
+ blocks:=make([]transport.OwnedStreamBlock,len(buffers))
+ for i,b:=range buffers{data:=b.Bytes();blocks[i]=transport.OwnedStreamBlock{Data:data,Charge:uint64(cap(data)+b.Start()),Release:b.Release}}
+ ctx,done:=s.wd.Begin(s.wctx);defer done()
+ _,e:=s.port.WriteReadGroup(ctx,s.id,t,blocks);return OperationError(ctx,e)
+}
+'''
+# A single owner-local send decision for a packetization turn. Engine retains
+# final independent validation and commits only the physically accepted prefix.
+p=T/'send_linux.go'
+a=get(p).index('func (s *Sender) batchBlocked(');b=get(p).index('\n// Header is written',a)
+files[p]=get(p)[:a]+r'''type packetGroupGrant struct{available,quantum uint64;pacingBlocked bool}
+func(s *Sender) packetGroupGrant(now time.Duration)packetGroupGrant{
+ c:=s.e.rec.Controller();at,ok:=s.e.pacer.Deadline()
+ return packetGroupGrant{c.Available(s.e.Flight()),c.PacingConfig().Quantum,ok&&now<at}
+}
+func(s *Sender) groupBlocked(g packetGroupGrant,bytes,packet uint64)Blocked{
+ if bytes>g.available||packet>g.available-bytes{s.e.rec.Controller().MarkCWNDLimited();return CongestionWindow}
+ if g.pacingBlocked{return PacingDeadline}
+ if bytes!=0&&(bytes>=g.quantum||packet>g.quantum-bytes){return BatchQuantum};return NotBlocked
+}
+func(s *Sender) batchBlocked(now time.Duration,bytes,packet uint64)Blocked{return s.groupBlocked(s.packetGroupGrant(now),bytes,packet)}
+'''+get(p)[b:]
+# Anchors are base formatted code, after earlier generator edits.
+edit(p,'var prepared uint64\n\tblocked := NotBlocked','groupGrant:=s.packetGroupGrant(now)\n var prepared uint64\n\tblocked := NotBlocked',2)
+edit(p,'s.batchBlocked(now, prepared, size)','s.groupBlocked(groupGrant,prepared,size)')
+edit(p,'s.batchBlocked(now, prepared, wireSize)','s.groupBlocked(groupGrant,prepared,wireSize)')
+# New tests: shared reservation, shrink to zero, exact storage accounting and
+# release of unused reservation. No real network or external dependency.
+new(T/'group_ready_test.go',r'''//go:build linux && (amd64 || arm64)
+package transport
+import "testing"
+func TestGroupAdmissionReadyTicket(t *testing.T){
+ a:=new(AdmissionLedger);a.update(100,50,0);r:=a.reserveRead(120)
+ if r==nil||r.Limit()!=120||a.Available()!=30{t.Fatal(r,a.Available())}
+ if a.ReserveDatagram(31,false){t.Fatal("overcommit")};if !a.ReserveDatagram(30,false){t.Fatal("datagram blocked")}
+ a.update(0,0,0);if a.Available()!=0||a.reserveRead(1)!=nil{t.Fatal("zero grant")}
+ r.Trim(80);if a.reading!=80{t.Fatal(a.reading)}
+ if !r.consume(a,60)||a.reading!=20||a.stream!=60{t.Fatal("consume")}
+ r.restore(10);if a.reading!=30||a.stream!=50{t.Fatal("rollback")}
+ r.Cancel();r.Cancel();if a.reading!=0||a.stream!=50{t.Fatal("cancel")}
+ a.ReleaseDatagram(30);a.update(100,0,50);if a.Available()!=50{t.Fatal(a.Available())}
+}
+func TestGroupAdmissionReadyCrossConnection(t *testing.T){
+ a,b:=new(AdmissionLedger),new(AdmissionLedger);a.update(50,0,0);r:=a.reserveRead(50)
+ if r.consume(b,1){t.Fatal("foreign ticket")};r.Cancel();if a.Available()!=50{t.Fatal(a.Available())}
+}
+''')
+new(ROOT/'modules/mirzaquic-purego/stream/tx_sized_test.go',r'''package stream
+import("testing";"errors")
+func TestSizedStorageOwnership(t *testing.T){
+ c,_:=NewCredit(200);budget:=NewBudget(100);tx,_:=NewTX(c,budget,200)
+ b:=make([]byte,20,20);released:=0
+ if e:=tx.CommitSized(b,false,func([]byte){released++},80);e!=nil{t.Fatal(e)}
+ if budget.Used()!=80{t.Fatal(budget.Used())}
+ if e:=tx.CommitSized(b,false,nil,30);!errors.Is(e,ErrBlocked){t.Fatal(e)}
+ if e:=tx.Ack(0,10,false);e!=nil||budget.Used()!=80{t.Fatal(e,budget.Used())}
+ if e:=tx.Ack(10,10,false);e!=nil||budget.Used()!=0||released!=1{t.Fatal(e,budget.Used(),released)}
+ if e:=tx.CommitSized(b,false,func([]byte){released++},80);e!=nil{t.Fatal(e)}
+ tx.Abort();if budget.Used()!=0||released!=2{t.Fatal(budget.Used(),released)}
+}
+''')
+
+# Shared raw TUN may not synchronously wait for a routed UDP grant.
+# Reuse the already present NAT queue and its existing route worker; do not
+# enlarge the NAT queue or invent a timer/rate policy.
+NROOT=ROOT/'trace-deps/sing/common/network'
+p=NROOT/'direct.go'
+edit(p,'type ReadWaitOptions struct {','''type MQPacketGrantSource interface{MQReadGrant(int)(int,error)}
+type ReadWaitOptions struct {
+ MQGrantSource MQPacketGrantSource''')
+p=ROOT/'sing-box/route/mq_direct.go'
+edit(p,'options := N.NewReadWaitOptions(source, destination)','''options := N.NewReadWaitOptions(source, destination)
+ if N.MQControllerGroups(){
+  if g,ok:=writer.(N.MQPacketGrantSource);ok{options.MQGrantSource=g}else if g,ok:=destination.(N.MQPacketGrantSource);ok{options.MQGrantSource=g}
+ }''')
+p=ROOT/'trace-deps/sing-tun/udp_nat.go'
+edit(p,'func (c *UDPNatConn) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {','''func (c *UDPNatConn) WaitReadPackets() (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {
+ return c.mqWaitReadPackets(0)
+}
+func (c *UDPNatConn) mqWaitReadPackets(limit int) (buffers []*buf.Buffer, destinations []M.Socksaddr, err error) {''')
+edit(p,'batchSize := max(1, options.BatchSize)','batchSize := max(1, options.BatchSize)\n if limit>0{batchSize=limit}')
+p=ROOT/'trace-deps/sing-tun/mq_direct.go'
+edit(p,'"context"','"context"\n "errors"\n "time"')
+edit(p,'func (c *UDPNatConn) MQRunDirectBatch(ctx context.Context, o N.ReadWaitOptions, sink N.MQDirectSink, renew func() error) (bool, error) {','''func (c *UDPNatConn) MQRunDirectBatch(ctx context.Context, o N.ReadWaitOptions, sink N.MQDirectSink, renew func() error) (bool, error) {
+ if o.MQGrantSource!=nil{return c.mqRunGranted(ctx,o,sink,renew)}''')
+files[p]=get(p)+r'''
+// Run in the existing routed worker. The TUN engine only enqueues ready
+// UDP data; it never blocks on a downstream QUIC congestion window.
+func(c *UDPNatConn) mqRunGranted(ctx context.Context,o N.ReadWaitOptions,sink N.MQDirectSink,renew func()error)(bool,error){
+ c.mqDirectMu.Lock();if c.mqDirect!=nil||c.isClosed(){c.mqDirectMu.Unlock();return false,nil};c.readWaitOptions.Store(&o);c.mqDirectMu.Unlock()
+ fmt.Fprintln(os.Stderr,"MQDIRECT source=nat attached=1 grant_worker=1")
+ report:=os.Getenv("MQ_GRANT_SUMMARY")=="1";var groups,packets,grants,waitNS uint64;maxGroup:=0
+ if report{defer func(){fmt.Fprintf(os.Stderr,"MQNAT_GRANT grants=%d groups=%d packets=%d max_group=%d grant_wait_ns=%d\n",grants,groups,packets,maxGroup,waitNS)}()}
+ for{
+  if e:=ctx.Err();e!=nil{return true,e}
+  // maximum is not a group policy: the writer's native controller selects it.
+  var start time.Time;if report{start=time.Now()}
+  n,e:=o.MQGrantSource.MQReadGrant(int(^uint(0)>>1));if report{grants++;waitNS+=uint64(time.Since(start))};if e!=nil{return true,e}
+  if n<=0{return true,errors.New("invalid native packet grant")}
+  b,a,e:=c.mqWaitReadPackets(n)
+  if e!=nil{if errors.Is(e,os.ErrDeadlineExceeded)&&renew!=nil{if e=renew();e==nil{continue}};return true,e}
+  if report{groups++;packets+=uint64(len(b));maxGroup=max(maxGroup,len(b))}
+  if e=sink(b,a);e!=nil&&!N.IsPacketTooBig(e){return true,e}
+ }
+}
+'''
 
 # All anchors validated before writing. gofmt is also a Go parser check.
 for p,s in files.items():p.write_text(s)
