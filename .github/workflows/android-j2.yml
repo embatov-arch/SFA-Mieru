@@ -1,7 +1,7 @@
-name: SFA Android ARM64 - J2 single-TUN software engines
+name: SFA Android ARM64 - J3 demand-driven TUN
 on:
   push:
-    branches: [mirzaquic-android-j2]
+    branches: [mirzaquic-android-j3-demand]
   workflow_dispatch:
 permissions:
   contents: read
@@ -69,6 +69,7 @@ jobs:
           rm ci/.android-apply-j.sh
           python3 ci/prepare-android-j.py
           python3 ci/prepare-idle-software.py
+          python3 ci/prepare-demand-tun.py
           git -C sing-box diff --exit-code HEAD -- protocol/naive
           test -z "$(git -C sing-box status --porcelain --untracked-files=all -- protocol/naive)"
       - name: Host compilation and regression checks
@@ -88,7 +89,7 @@ jobs:
             github.com/sagernet/sing-tun github.com/sagernet/sing-anytls \
             github.com/sagernet/sing/common/bufio \
             mirzaquic/purego/stream mirzaquic/purego/transport mirzaquic/purego/tuicbridge
-          echo J2_ALL_PACKAGES_COMPILE=PASS
+          echo J3_ALL_PACKAGES_COMPILE=PASS
           go test -mod=mod -ldflags=-checklinkname=0 -tags "$tags" ./protocol/mieru ./option ./include
           go test -mod=mod -tags "$tags" mirzaquic/purego/stream -count=1
           go test -mod=mod -tags "$tags" mirzaquic/purego/transport mirzaquic/purego/tuicbridge -run '^(TestGroupAdmission|TestControllerRawTUNQuantum|TestBorrowedBatchPartial$)' -count=1
@@ -126,15 +127,15 @@ jobs:
         run: |
           set -Eeuo pipefail
           tags=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
-          go test -mod=mod -tags "$tags" -ldflags=-checklinkname=0 -c -o ../dist/tun-j2.test github.com/sagernet/sing-tun
+          go test -mod=mod -tags "$tags" -ldflags=-checklinkname=0 -c -o ../dist/tun-j3-demand.test github.com/sagernet/sing-tun
           sudo modprobe tun || true
           if ! test -c /dev/net/tun; then
             sudo mkdir -p /dev/net
             sudo mknod /dev/net/tun c 10 200
           fi
-          sudo env GOMAXPROCS=2 MQ_SOFT_TUN=1 MQ_ALL_GRANTS=1 MQ_UNIFIED_GRANT=1 MQ_GRANT_OVERLAP=1 ../dist/tun-j2.test -test.v -test.timeout=8m -test.run '^TestMQSoftware(SingleQueueKernel|PairAffinity)$' | tee ../dist/soft-tun-test.txt
-          grep -F 'SOFTWARE_TUN_TWO_OWNERS=PASS' ../dist/soft-tun-test.txt
-          sudo env GOMAXPROCS=2 MQ_SOFT_TUN=1 MQ_ALL_GRANTS=1 MQ_UNIFIED_GRANT=1 MQ_GRANT_OVERLAP=1 ../dist/tun-j2.test -test.v -test.timeout=15m -test.run '^TestGoKernel(Packet|PacketFragments|PacketMapping|Handshake|Close|HalfClose)$'
+          sudo env GOMAXPROCS=2 MQ_SOFT_TUN=1 MQ_ALL_GRANTS=1 MQ_UNIFIED_GRANT=1 MQ_GRANT_OVERLAP=1 ../dist/tun-j3-demand.test -test.v -test.timeout=8m -test.run '^TestMQSoftware(SingleQueueKernel|DemandPick)$' | tee ../dist/soft-tun-test.txt
+          grep -F 'SOFTWARE_TUN_DEMAND_GROWTH=PASS' ../dist/soft-tun-test.txt
+          sudo env GOMAXPROCS=2 MQ_SOFT_TUN=1 MQ_ALL_GRANTS=1 MQ_UNIFIED_GRANT=1 MQ_GRANT_OVERLAP=1 ../dist/tun-j3-demand.test -test.v -test.timeout=15m -test.run '^TestGoKernel(Packet|PacketFragments|PacketMapping|Handshake|Close|HalfClose)$'
           go test -mod=mod -tags "$tags" -ldflags=-checklinkname=0 github.com/sagernet/sing-anytls -run '^TestMQIdleDeadlineLifecycle$' -count=1 -v
           echo SOFTWARE_TUN_REGRESSION=PASS
       - uses: android-actions/setup-android@v4
@@ -201,20 +202,20 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 ci/apk-verify.py
-          mv dist/SFA-MirzaQUIC-1.15.0-alpha.17-arm64-v8a.apk dist/SFA-MirzaQUIC-J2-arm64-v8a.apk
+          mv dist/SFA-MirzaQUIC-1.15.0-alpha.17-arm64-v8a.apk dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           aapt=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
           test -n "$signer" && test -n "$aapt"
-          "$signer" verify --verbose --print-certs dist/SFA-MirzaQUIC-J2-arm64-v8a.apk | tee dist/signing.txt
-          "$aapt" dump badging dist/SFA-MirzaQUIC-J2-arm64-v8a.apk > dist/apk-badging.txt
-          grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='757'" dist/apk-badging.txt
-          sha256sum dist/SFA-MirzaQUIC-J2-arm64-v8a.apk > dist/SHA256SUMS
+          "$signer" verify --verbose --print-certs dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk | tee dist/signing.txt
+          "$aapt" dump badging dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk > dist/apk-badging.txt
+          grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='758'" dist/apk-badging.txt
+          sha256sum dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk > dist/SHA256SUMS
           printf 'J_BASE=c10caf3d27ca31c9bb9bded23f2da8ef3b7a5b8c\nAPK_SOURCE=%s\n' "$GITHUB_SHA" > dist/build-info.txt
           echo APK_VERIFIED=PASS
       - uses: actions/upload-artifact@v4
         with:
-          name: SFA-MirzaQUIC-J2-arm64-release
-          path: dist/SFA-MirzaQUIC-J2-arm64-v8a.apk
+          name: SFA-MirzaQUIC-J3-demand-arm64-release
+          path: dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
