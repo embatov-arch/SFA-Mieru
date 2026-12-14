@@ -4,14 +4,47 @@ import (
 	"io"
 	"mirzaquic/purego/wire"
 	"sort"
+	"sync"
 )
 
 type fragment struct {
 	offset uint64
 	data   []byte
+	storage *rxPacketStorage
 }
 
 func (f fragment) end() uint64 { return f.offset + uint64(len(f.data)) }
+
+// Exact-length reuse for typical QUIC STREAM packet payloads. These are
+// allocation classes only: any other valid length uses ordinary allocation.
+// Budget accounting is unchanged (cap == len); no extra queued payload.
+const rxPoolMin = 1200
+const rxPoolMax = 1452
+type rxPacketStorage struct { data []byte }
+var rxPacketPools [rxPoolMax-rxPoolMin+1]sync.Pool
+func newRXFragment(offset uint64, data []byte) fragment {
+ f := fragment{offset:offset}
+ n := len(data)
+ if n >= rxPoolMin && n <= rxPoolMax {
+  pool := &rxPacketPools[n-rxPoolMin]
+  if v:=pool.Get(); v!=nil { f.storage=v.(*rxPacketStorage) } else { f.storage=&rxPacketStorage{data:make([]byte,n)} }
+  f.data=f.storage.data
+ } else { f.data=make([]byte,n) }
+ copy(f.data,data)
+ return f
+}
+func (r *RX) releaseFragment(f fragment) {
+ r.budget.release(uint64(cap(f.data)))
+ if f.storage!=nil { rxPacketPools[len(f.data)-rxPoolMin].Put(f.storage) }
+}
+// Advance the descriptor head; compact only when the consumed prefix is at
+// least as large as the remaining suffix. No per-read full-array move.
+func (r *RX) consumePrefix(i int) {
+ clear(r.frags[r.head:i]); r.head=i
+ if i==len(r.frags) { r.frags=r.frags[:0]; r.head=0 } else if i>=len(r.frags)-i {
+  n:=copy(r.frags,r.frags[i:]); clear(r.frags[n:]); r.frags=r.frags[:n]; r.head=0
+ }
+}
 
 // RX delivers contiguous bytes synchronously without a copy and retains only
 // new out-of-order bytes. Consumer must accept each slice synchronously and
@@ -25,6 +58,7 @@ type RX struct {
 	limit, high, next, final uint64
 	finalSet, reset          bool
 	frags                    []fragment
+	head                     int
 }
 
 func NewRX(c *Credit, b *Budget, limit uint64) (*RX, error) {
@@ -97,8 +131,8 @@ func (r *RX) Push(offset uint64, data []byte, fin bool, consume func([]byte)) er
 		// wins overlap and is delivered without an additional copy.
 		for offset < end {
 			n := len(data)
-			if len(r.frags) > 0 && r.frags[0].offset-offset < uint64(n) {
-				n = int(r.frags[0].offset - offset)
+			if len(r.frags) > r.head && r.frags[r.head].offset-offset < uint64(n) {
+				n = int(r.frags[r.head].offset - offset)
 			}
 			if n > 0 {
 				consume(data[:n])
@@ -117,6 +151,13 @@ func (r *RX) Push(offset uint64, data []byte, fin bool, consume func([]byte)) er
 }
 
 func (r *RX) buffer(offset, end uint64, data []byte, fin bool) error {
+ // In-order/non-overlapping append: skip gap search and descriptor insertion.
+ if r.head==len(r.frags) || r.frags[len(r.frags)-1].end()<=offset {
+  if !r.budget.reserve(uint64(len(data))) { return ErrBlocked }
+  r.account(end,fin)
+  r.frags=append(r.frags,newRXFragment(offset,data))
+  return nil
+ }
 	// Preflight all uncovered bytes before changing state. Keep only the gaps.
 	missing := uint64(0)
 	r.gaps(offset, end, func(a, b uint64) { missing += b - a })
@@ -128,7 +169,7 @@ func (r *RX) buffer(offset, end uint64, data []byte, fin bool) error {
 	// invalidate the next search; there is no duplicate payload allocation.
 	pos := offset
 	for pos < end {
-		i := sort.Search(len(r.frags), func(i int) bool { return r.frags[i].end() > pos })
+		i := r.head + sort.Search(len(r.frags)-r.head, func(i int) bool { return r.frags[r.head+i].end() > pos })
 		if i < len(r.frags) && r.frags[i].offset <= pos {
 			pos = r.frags[i].end()
 			continue
@@ -137,17 +178,15 @@ func (r *RX) buffer(offset, end uint64, data []byte, fin bool) error {
 		if i < len(r.frags) && r.frags[i].offset < stop {
 			stop = r.frags[i].offset
 		}
-		b := make([]byte, int(stop-pos))
-		copy(b, data[pos-offset:stop-offset])
 		r.frags = append(r.frags, fragment{})
 		copy(r.frags[i+1:], r.frags[i:])
-		r.frags[i] = fragment{pos, b}
+		r.frags[i] = newRXFragment(pos,data[pos-offset:stop-offset])
 		pos = stop
 	}
 	return nil
 }
 func (r *RX) gaps(start, end uint64, f func(uint64, uint64)) {
-	i := sort.Search(len(r.frags), func(i int) bool { return r.frags[i].end() > start })
+	i := r.head + sort.Search(len(r.frags)-r.head, func(i int) bool { return r.frags[r.head+i].end() > start })
 	for ; i < len(r.frags) && r.frags[i].offset < end; i++ {
 		v := r.frags[i]
 		if v.offset > start {
@@ -165,19 +204,15 @@ func (r *RX) gaps(start, end uint64, f func(uint64, uint64)) {
 	}
 }
 func (r *RX) drain(consume func([]byte)) {
-	i := 0
+	i := r.head
 	for i < len(r.frags) && r.frags[i].offset == r.next {
 		f := r.frags[i]
 		consume(f.data)
 		r.next = f.end()
-		r.budget.release(uint64(cap(f.data)))
+		r.releaseFragment(f)
 		i++
 	}
-	if i > 0 {
-		n := copy(r.frags, r.frags[i:])
-		clear(r.frags[n:])
-		r.frags = r.frags[:n]
-	}
+	if i > r.head { r.consumePrefix(i) }
 }
 
 // Reset validates the final size even after FIN, consumes connection credit for
@@ -188,10 +223,11 @@ func (r *RX) Reset(final uint64) error {
 	}
 	r.account(final, true)
 	r.reset = true
-	for _, f := range r.frags {
-		r.budget.release(uint64(cap(f.data)))
+	for _, f := range r.frags[r.head:] {
+		r.releaseFragment(f)
 	}
 	r.frags = nil
+	r.head = 0
 	return nil
 }
 
@@ -199,10 +235,11 @@ func (r *RX) Reset(final uint64) error {
 // entire connection terminates; it does not pretend a RESET was received.
 func (r *RX) Limit() uint64 { return r.limit }
 func (r *RX) Abort() {
-	for _, f := range r.frags {
-		r.budget.release(uint64(cap(f.data)))
+	for _, f := range r.frags[r.head:] {
+		r.releaseFragment(f)
 	}
 	r.frags = nil
+	r.head = 0
 	r.reset = true
 }
 
@@ -237,7 +274,7 @@ func (r *RX) ReadBuffered(dst []byte) (int, error) {
 	if len(dst) == 0 {
 		return 0, nil
 	}
-	n, i := 0, 0
+	n, i := 0, r.head
 	for n < len(dst) && i < len(r.frags) {
 		f := r.frags[i]
 		if f.offset > r.next {
@@ -252,14 +289,10 @@ func (r *RX) ReadBuffered(dst []byte) (int, error) {
 		if r.next != f.end() {
 			break
 		}
-		r.budget.release(uint64(cap(f.data)))
+		r.releaseFragment(f)
 		i++
 	}
-	if i != 0 {
-		k := copy(r.frags, r.frags[i:])
-		clear(r.frags[k:])
-		r.frags = r.frags[:k]
-	}
+	if i > r.head { r.consumePrefix(i) }
 	if n != 0 {
 		return n, nil
 	}
@@ -272,10 +305,11 @@ func (r *RX) ReadBuffered(dst []byte) (int, error) {
 // DiscardBuffered is used only when the application stops reading. The
 // highest received offset remains part of QUIC flow/final-size accounting.
 func (r *RX) DiscardBuffered() {
-	for _, f := range r.frags {
-		r.budget.release(uint64(cap(f.data)))
+	for _, f := range r.frags[r.head:] {
+		r.releaseFragment(f)
 	}
 	r.frags = nil
+	r.head = 0
 	r.next = r.high
 }
 func (r *RX) DiscardFrame(offset uint64, data []byte, fin bool) error {
