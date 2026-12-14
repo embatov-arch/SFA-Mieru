@@ -1,0 +1,185 @@
+name: SFA Android ARM64 - MirzaQUIC J compatible
+on:
+  push:
+    branches: [mirzaquic-android-stable-j]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          path: sing-box
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box-for-android
+          ref: c9ca21f80d058662ad023b7c4d5997cc621d8a5d
+          path: sing-box-for-android
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: enfein/mbox
+          ref: 1c5b39718ebcd05e6adb31f95246fbf056be9bd7
+          path: mbox
+          persist-credentials: false
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check existing release signing
+        env:
+          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
+          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          : "${SFA_KEYSTORE:?Missing original signing keystore secret}"
+          : "${SFA_PASSWORD:?Missing original signing password secret}"
+          umask 077
+          k=$(mktemp)
+          trap 'rm -f "$k"' EXIT
+          printf '%s' "$SFA_KEYSTORE" | base64 -d > "$k"
+          keytool -list -keystore "$k" -storepass:env SFA_PASSWORD -alias sfa-quic
+          echo SIGNING_PREFLIGHT=PASS
+      - name: Apply exact J core (same preparation as Linux CI)
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('ci/tuic-mirza-build.sh')
+          s=p.read_text()
+          marker='(cd sing-box; CGO_ENABLED=0 go test -mod=mod mirzaquic/purego/stream -count=1)'
+          assert s.count(marker)==1
+          Path('ci/.android-apply-j.sh').write_text(s[:s.index(marker)])
+          PY
+          bash ci/.android-apply-j.sh
+          rm ci/.android-apply-j.sh
+          python3 ci/prepare-android-j.py
+          git -C sing-box diff --exit-code HEAD -- protocol/naive
+          test -z "$(git -C sing-box status --porcelain --untracked-files=all -- protocol/naive)"
+      - name: Host compilation and regression checks
+        working-directory: sing-box
+        env:
+          CGO_ENABLED: '0'
+          MQ_ALL_GRANTS: '1'
+          MQ_UNIFIED_GRANT: '1'
+          MQ_GRANT_OVERLAP: '1'
+        run: |
+          set -Eeuo pipefail
+          tags=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
+          go test -mod=mod -ldflags=-checklinkname=0 -tags "$tags" ./protocol/mieru ./option ./include
+          go test -mod=mod -tags "$tags" mirzaquic/purego/stream -count=1
+          go test -mod=mod -tags "$tags" mirzaquic/purego/transport mirzaquic/purego/tuicbridge -run '^(TestGroupAdmission|TestControllerRawTUNQuantum|TestBorrowedBatchPartial$)' -count=1
+          go test -mod=mod -tags "$tags" github.com/sagernet/sing/common/bufio -run '^(TestMQReadyWrappedTCP|TestMQCompactReadyPacket|TestMQGrantedDescriptorReuse)$' -count=1
+          go test -mod=mod -tags "$tags" ./protocol/tuic -run '^TestMirzaPacketSequence$' -count=1
+          go build -mod=mod -tags "$tags" -o ../dist/host-check ./cmd/sing-box
+          python3 - <<'PY'
+          import json, pathlib
+          p=pathlib.Path('../dist')
+          for transport in ('TCP','UDP'):
+              c={'log':{'level':'warn'},'outbounds':[{'type':'mieru','tag':'out','server':'127.0.0.1','server_port':29999,'transport':transport,'username':'test-user','password':'test-password'}],'route':{'final':'out'}}
+              (p/f'mieru-{transport}.json').write_text(json.dumps(c))
+          for mode in ('native','quic'):
+              c={'log':{'level':'warn'},'outbounds':[{'type':'tuic','tag':'out','server':'127.0.0.1','server_port':29999,'uuid':'11223344-5566-4788-99aa-bbccddeeff01','password':'local-test-only','udp_relay_mode':mode,'tls':{'enabled':True,'server_name':'test.example'}}],'route':{'final':'out'}}
+              (p/f'tuic-{mode}.json').write_text(json.dumps(c))
+          PY
+          for cfg in ../dist/{mieru,tuic}-*.json; do ../dist/host-check check -c "$cfg"; done
+          echo HOST_CONFIG_CHECK=PASS
+      - uses: android-actions/setup-android@v4
+      - name: Official SDK / NDK
+        run: |
+          sdkmanager 'platforms;android-37.1' 'ndk;28.0.13004108'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
+      - name: Verify static Android Cronet dependency, not purego loader
+        working-directory: sing-box
+        run: |
+          set -Eeuo pipefail
+          export GOOS=android GOARCH=arm64 CGO_ENABLED=1
+          export CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          tags=with_quic,with_gvisor,with_mirzaquic_purego,with_naive_outbound,tfogo_checklinkname0
+          go list -mod=mod -tags "$tags" -deps ./experimental/libbox > /tmp/sfa-j-android-deps.txt
+          grep -Fx 'github.com/sagernet/cronet-go/lib/android_arm64' /tmp/sfa-j-android-deps.txt
+          go list -mod=mod -tags "$tags" -f '{{join .CgoFiles " "}}' github.com/sagernet/cronet-go/lib/android_arm64 | grep -w libcronet_cgo.go
+          echo ANDROID_CRONET_STATIC=PASS
+      - name: Official gomobile tools
+        working-directory: sing-box
+        run: |
+          make lib_install
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          gomobile init
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Build ARM64 libbox with J and original Cronet
+        run: |
+          set -Eeuo pipefail
+          mkdir -p sing-box-for-android/app/libs
+          cd sing-box
+          CGO_ENABLED=0 GOFLAGS=-mod=mod go run ./cmd/internal/build_libbox -target android -platform android/arm64
+      - name: Verify ARM64 AAR
+        run: |
+          set -Eeuo pipefail
+          a=sing-box-for-android/app/libs/libbox.aar
+          test -s "$a"
+          unzip -tq "$a"
+          unzip -Z1 "$a" | grep -Fx classes.jar
+          unzip -Z1 "$a" | grep -Fx 'jni/arm64-v8a/libbox.so'
+          so=$(mktemp)
+          trap 'rm -f "$so"' EXIT
+          unzip -p "$a" jni/arm64-v8a/libbox.so > "$so"
+          elf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$elf" -h "$so" | grep -E 'Machine:[[:space:]]+AArch64'
+          "$elf" -d "$so" | tee /tmp/sfa-j-libbox-dynamic.txt
+          if grep -Eq 'NEEDED.*\[(libcronet|libngtcp2|libssl|libcrypto)[^]]*\]' /tmp/sfa-j-libbox-dynamic.txt; then
+            echo 'Unexpected external Cronet or crypto shared library' >&2; exit 1
+          fi
+      - name: Build signed original-ID ARM64 APK
+        working-directory: sing-box-for-android
+        env:
+          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
+          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          trap 'rm -f app/release.keystore local.properties' EXIT
+          printf '%s' "$SFA_KEYSTORE" | base64 -d > app/release.keystore
+          printf 'KEYSTORE_PASS=%s\nALIAS_NAME=sfa-quic\nALIAS_PASS=%s\n' "$SFA_PASSWORD" "$SFA_PASSWORD" > local.properties
+          chmod +x gradlew
+          ./gradlew :app:assembleOtherRelease --no-daemon
+      - name: Verify APK, signing, application ID and version
+        run: |
+          set -Eeuo pipefail
+          python3 ci/apk-verify.py
+          mv dist/SFA-MirzaQUIC-1.15.0-alpha.17-arm64-v8a.apk dist/SFA-MirzaQUIC-J-arm64-v8a.apk
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          aapt=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          test -n "$signer" && test -n "$aapt"
+          "$signer" verify --verbose --print-certs dist/SFA-MirzaQUIC-J-arm64-v8a.apk | tee dist/signing.txt
+          "$aapt" dump badging dist/SFA-MirzaQUIC-J-arm64-v8a.apk > dist/apk-badging.txt
+          grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='756'" dist/apk-badging.txt
+          sha256sum dist/SFA-MirzaQUIC-J-arm64-v8a.apk > dist/SHA256SUMS
+          printf 'J_BASE=c10caf3d27ca31c9bb9bded23f2da8ef3b7a5b8c\nAPK_SOURCE=%s\n' "$GITHUB_SHA" > dist/build-info.txt
+          echo APK_VERIFIED=PASS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SFA-MirzaQUIC-J-arm64-release
+          path: |
+            dist/SFA-MirzaQUIC-J-arm64-v8a.apk
+            dist/SHA256SUMS
+            dist/signing.txt
+            dist/apk-badging.txt
+            dist/build-info.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
