@@ -1210,11 +1210,15 @@ func TestGroupAdmissionReadyReadHint(t *testing.T){
 # requested payload+headroom. One measured copy trades CPU for storage.
 # Only the already-specialized Mirza granted Linux reader is changed.
 p=F/'packet_batch_grant_linux.go'
-edit(p,'w.mqOutBuffers[i] = w.buffers[i]','''b:=w.buffers[i]
+regex(p,r'w\.mqOutBuffers\[i\] = w\.buffers\[i\]\s*\n\s*w\.buffers\[i\] = nil', '''original:=w.buffers[i];b:=original
   if N.MQControllerGroups(){
    old:=b.RawCap();b=mqCompactReadyPacket(w.options,b)
-   if b!=w.buffers[i]{w.mqCompactPackets++;w.mqCompactBytes+=uint64(b.Len());w.mqCompactSaved+=uint64(old-b.RawCap())}
+   if b!=original{
+    w.mqCompactPackets++;w.mqCompactBytes+=uint64(b.Len());w.mqCompactSaved+=uint64(old-b.RawCap())
+    mqResetReadyScratch(w.options,original);w.mqScratchReused++
+   }
   }
+  if b==original{w.buffers[i]=nil;w.iovecs[i]=unix.Iovec{};w.msgvec[i]=mmsghdr{}}
   w.mqOutBuffers[i]=b''')
 # N is already imported by the controller-groups overlay.
 new(F/'mq_udp_compact_linux.go',r'''//go:build linux
@@ -1223,6 +1227,8 @@ import(
  "github.com/sagernet/sing/common/buf"
  N "github.com/sagernet/sing/common/network"
 )
+// Compact only the transferred packet. The caller retains the original
+// receive scratch on a successful copy; no alias to that scratch escapes.
 func mqCompactReadyPacket(o N.ReadWaitOptions,b *buf.Buffer)*buf.Buffer{
  need:=max(1,b.Len())+o.FrontHeadroom+o.RearHeadroom
  if need>b.RawCap()/4{return b}
@@ -1231,8 +1237,16 @@ func mqCompactReadyPacket(o N.ReadWaitOptions,b *buf.Buffer)*buf.Buffer{
  if small.RawCap()>=b.RawCap(){small.Release();return b}
  copy(small.Extend(b.Len()),b.Bytes())
  o.PostReturn(small)
- b.Release()
  return small
+}
+// Restore precisely the same layout as NewPacketBuffer, without allocating.
+func mqResetReadyScratch(o N.ReadWaitOptions,b *buf.Buffer){
+ // PostReturn restored rear headroom; preserve the original logical
+ // capacity, not the larger rounded-up pool backing size.
+ capacity:=b.Start()+b.Len()+b.FreeLen()
+ b.Reset();b.Reserve(b.RawCap()-capacity)
+ if o.FrontHeadroom>0{b.Resize(o.FrontHeadroom,0)}
+ if o.RearHeadroom>0{b.Reserve(o.RearHeadroom)}
 }
 ''')
 p=F/'packet_batch_mmsg.go'
@@ -1252,6 +1266,7 @@ func TestMQCompactReadyPacket(t *testing.T){
   if !bytes.Equal(x.Bytes(),want)||x.Start()<o.FrontHeadroom||x.FreeLen()<o.RearHeadroom{t.Fatal(n,"payload/headroom")}
   if n==1100&&(x==b||x.RawCap()>=old){t.Fatal("not compacted",old,x.RawCap())}
   if n==10000&&x!=b{t.Fatal("unnecessary copy")}
+  if x!=b{capacity:=b.Start()+b.Len()+b.FreeLen();mqResetReadyScratch(o,b);if b.Len()!=0||b.Start()!=o.FrontHeadroom||b.FreeLen()!=capacity-o.FrontHeadroom-o.RearHeadroom{t.Fatal("scratch layout")};b.Release()}
   x.Release()
  }
 }
@@ -1337,6 +1352,86 @@ p=F/'copy_direct.go'
 edit(p,'limit, err = grantWriter.MQReadGrant(maximum)','''if sw,ok:=grantWriter.(interface{MQReadGrantSized(int,int)(int,error)});ok{
     if sr,ok:=source.(interface{MQReadStorageSize()int});ok{limit,err=sw.MQReadGrantSized(maximum,sr.MQReadStorageSize())}else{limit,err=grantWriter.MQReadGrant(maximum)}
  }else{limit,err=grantWriter.MQReadGrant(maximum)}''')
+
+
+# K: preserve the original sing idle-release contract, but avoid returning
+# receive scratch to the allocator after every compacted datagram. The reader
+# owns retained scratch until EAGAIN, timeout or close. No extra payload queue.
+p=F/'packet_batch_mmsg.go'
+edit(p,'mqReadStorage int','mqReadStorage int\n mqScratchReused,mqScratchAllocated,mqReadReprobes,mqTruncated uint64')
+# Only specialized granted reads use this diagnostic; actual allocation policy
+# remains the same. The helper is installed by rx-reuse.py.
+edit(p,'buffer = w.options.NewPacketBuffer()','buffer = w.options.NewPacketBuffer()\n if w.mqReadLimit>0&&N.MQControllerGroups(){w.mqScratchAllocated++}')
+# Upstream releases unused receive storage before parking. Keep that behavior.
+# Once the raw read callback returns false, a new callback must probe before
+# rebuilding the released workspace, including on spurious readiness.
+regex(p,r'w\.releaseBuffers\(\)\s*\n(\s*)return false', 'w.releaseBuffers()\n if w.mqReadLimit>0&&N.MQControllerGroups(){w.probe=true;w.mqReadReprobes++}\n return false',2)
+p=F/'packet_batch_grant_linux.go'
+# mqDirty is computed by the original rx-reuse callback. It rebuilds the
+# returned prefix and possibly touched boundary before the next syscall.
+# Retained scratch remains valid, so clear only transferred pointers (above).
+edit(p,'clear(w.iovecs[:w.readN])\n\tclear(w.msgvec[:w.readN])','// MQReadGrantedPackets clears only transferred descriptors; retained scratch is still owned by this reader.')
+edit(p,'compact_saved=%d", w.mqSyscalls, w.mqRequested, w.mqReceived, w.mqBuilds,w.mqCompactPackets,w.mqCompactBytes,w.mqCompactSaved)', 'compact_saved=%d scratch_reused=%d scratch_allocated=%d read_reprobes=%d", w.mqSyscalls, w.mqRequested, w.mqReceived, w.mqBuilds,w.mqCompactPackets,w.mqCompactBytes,w.mqCompactSaved,w.mqScratchReused,w.mqScratchAllocated,w.mqReadReprobes)')
+new(F/'mq_udp_scratch_linux_test.go',r'''//go:build linux
+package bufio
+import("bytes";"net";"testing";"time"; N "github.com/sagernet/sing/common/network")
+func TestMQGrantedScratchReuse(t *testing.T){
+ old:=N.MQIngressHint;N.MQIngressHint=func()(int,int){return 64,100000};defer func(){N.MQIngressHint=old}()
+ rx,e:=net.ListenUDP("udp4",&net.UDPAddr{IP:net.IPv4(127,0,0,1)});if e!=nil{t.Fatal(e)};defer rx.Close()
+ tx,e:=net.DialUDP("udp4",nil,rx.LocalAddr().(*net.UDPAddr));if e!=nil{t.Fatal(e)};defer tx.Close()
+ raw,e:=rx.SyscallConn();if e!=nil{t.Fatal(e)}
+ w:=&syscallPacketBatchReadWaiter{rawConn:raw};w.InitializeReadWaiter(N.ReadWaitOptions{BatchSize:8,FrontHeadroom:32,RearHeadroom:16});defer w.releaseBuffers()
+ if e=rx.SetReadDeadline(time.Now().Add(3*time.Second));e!=nil{t.Fatal(e)}
+ send:=func(b []byte){t.Helper();if _,e:=tx.Write(b);e!=nil{t.Fatal(e)}}
+ first:=bytes.Repeat([]byte{0x12},1100);second:=bytes.Repeat([]byte{0x34},1100)
+ send(first);a,_,e:=w.MQReadGrantedPackets(8);if e!=nil||len(a)!=1{t.Fatal(e,len(a))};held:=a[0];defer held.Release()
+ scratch:=w.buffers[0];allocated:=w.mqScratchAllocated
+ if scratch==nil||scratch==held||scratch.Len()!=0{t.Fatal("scratch ownership")}
+ send(second);b,_,e:=w.MQReadGrantedPackets(8);if e!=nil||len(b)!=1{t.Fatal(e,len(b))}
+ if w.buffers[0]!=scratch||w.mqScratchAllocated!=allocated||!bytes.Equal(held.Bytes(),first)||!bytes.Equal(b[0].Bytes(),second){b[0].Release();t.Fatal("scratch reuse or retained payload changed")};b[0].Release()
+ // Non-compacted buffer ownership still transfers; do not retain its slot.
+ large:=bytes.Repeat([]byte{0x56},10000);send(large);c,_,e:=w.MQReadGrantedPackets(8);if e!=nil||len(c)!=1{t.Fatal(e,len(c))};if c[0]!=scratch||w.buffers[0]!=nil||!bytes.Equal(c[0].Bytes(),large){c[0].Release();t.Fatal("large packet transfer")};c[0].Release()
+ if e=rx.SetReadDeadline(time.Now().Add(20*time.Millisecond));e!=nil{t.Fatal(e)}
+ if _,_,e=w.MQReadGrantedPackets(8);e==nil{t.Fatal("expected idle timeout")}
+ for _,x:=range w.buffers{if x!=nil{t.Fatal("retained scratch after idle")}}
+}
+''')
+# Always release receiver-owned scratch on the existing copy's terminal path.
+# Output buffers have transferred to the destination and are not released here.
+p=F/'packet_batch_grant_linux.go'
+files[p]=get(p)+r'''
+func(w *syscallPacketBatchReadWaiter)MQReleaseReadScratch(){
+ w.releaseBuffers();w.mqPrepared=0;w.mqDirty=0
+ clear(w.mqOutBuffers);clear(w.mqOutAddresses)
+}
+'''
+p=F/'copy_direct.go'
+edit(p,'fmt.Fprintln(os.Stderr, "MQGRANT_READ attached=1")','''fmt.Fprintln(os.Stderr, "MQGRANT_READ attached=1")
+ if closer,ok:=source.(interface{MQReleaseReadScratch()});ok{defer closer.MQReleaseReadScratch()}''')
+# Do not silently forward truncated datagrams. Preserve the existing receive
+# buffer size; valid messages in a returned vector keep their original order.
+p=F/'packet_batch_grant_linux.go'
+edit(p,'for i := 0; i < w.readN; i++ {','''accepted:=0
+ for i := 0; i < w.readN; i++ {
+  if N.MQControllerGroups()&&w.msgvec[i].msgHdr.Flags&unix.MSG_TRUNC!=0{
+   mqResetReadyScratch(w.options,w.buffers[i]);w.mqTruncated++;continue
+  }''')
+edit(p,'w.mqOutBuffers[i]=b','w.mqOutBuffers[accepted]=b')
+edit(p,'w.mqOutAddresses[i] = w.destinations[i]','w.mqOutAddresses[accepted]=w.destinations[i]\n accepted++')
+edit(p,'return w.mqOutBuffers, w.mqOutAddresses, nil','''if accepted==0{return nil,nil,N.ErrPacketTooBig}
+ return w.mqOutBuffers[:accepted],w.mqOutAddresses[:accepted],nil''')
+edit(p,'read_reprobes=%d", w.mqSyscalls','read_reprobes=%d truncated=%d", w.mqSyscalls')
+edit(p,'w.mqScratchAllocated,w.mqReadReprobes)','w.mqScratchAllocated,w.mqReadReprobes,w.mqTruncated)')
+p=F/'mq_udp_scratch_linux_test.go'
+edit(p,'"bytes";"net";','"bytes";"errors";"net";')
+edit(p,'if e=rx.SetReadDeadline(time.Now().Add(20*time.Millisecond));e!=nil{t.Fatal(e)}','''// Oversize relative to the upstream receive buffer: never forward its
+ // truncated contents as a valid datagram. The following packet survives.
+ send(bytes.Repeat([]byte{0xab},40000));send(second)
+ good,_,e:=w.MQReadGrantedPackets(8)
+ if errors.Is(e,N.ErrPacketTooBig){good,_,e=w.MQReadGrantedPackets(8)}
+ if e!=nil||len(good)!=1||!bytes.Equal(good[0].Bytes(),second){t.Fatal("truncation handling",e,len(good))};good[0].Release()
+ if w.mqTruncated!=1{t.Fatal("truncated counter",w.mqTruncated)}
+ if e=rx.SetReadDeadline(time.Now().Add(20*time.Millisecond));e!=nil{t.Fatal(e)}''')
 
 # All anchors validated before writing. gofmt is also a Go parser check.
 for p,s in files.items():p.write_text(s)

@@ -1,7 +1,7 @@
 name: MirzaQUIC TUIC with original Naive
 on:
   push:
-    branches: [mirzaquic-naive-h3-b0c2b93, mirzaquic-tuic-rx-479cf94, mirzaquic-tuic-unified-814dc63, mirzaquic-tuic-groups-09d0699, mirzaquic-tuic-ready-grant-c0aff5e, mirzaquic-tuic-direct-udp-e2371d3, mirzaquic-tuic-prepare-1ccdff6, mirzaquic-tuic-ready-udp-efd9856, mirzaquic-tuic-storage-53ca383, mirzaquic-tuic-view-74a344b, mirzaquic-tuic-storage-read-a19d167]
+    branches: [mirzaquic-naive-h3-b0c2b93, mirzaquic-tuic-rx-479cf94, mirzaquic-tuic-unified-814dc63, mirzaquic-tuic-groups-09d0699, mirzaquic-tuic-ready-grant-c0aff5e, mirzaquic-tuic-direct-udp-e2371d3, mirzaquic-tuic-prepare-1ccdff6, mirzaquic-tuic-ready-udp-efd9856, mirzaquic-tuic-storage-53ca383, mirzaquic-tuic-view-74a344b, mirzaquic-tuic-storage-read-a19d167, mirzaquic-tuic-rx-scratch-c10caf3]
   workflow_dispatch:
 permissions:
   contents: read
