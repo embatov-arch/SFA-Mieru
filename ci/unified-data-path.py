@@ -1086,6 +1086,100 @@ func TestGroupAdmissionPhysicalCharge(t *testing.T){
 }
 ''')
 
+# The ring is a storage queue; the controller grants a wire-byte send turn.
+# Build only a conservative candidate prefix, never remove an unsent suffix.
+# Include the crossing packet (possibly only its first fragment will fit).
+p=B/'owned_linux.go'
+edit(p,'n := min(netbatch.BatchSize, r.count)','n := min(netbatch.BatchSize, r.count)\n filled:=0')
+regex(p,r'if congestion\.ControllerGroups\s*\{\s*n\s*=\s*r\.count\s*\}',r'''if congestion.ControllerGroups {
+ n=groupViewPrefix(r.count,r.cursor,q.DatagramLogicalBudget(),func(i int)int{
+  // Copy each selected descriptor in the same pass used to count it.
+  if i>=len(r.view){r.view=growGroupSlice(r.view,i+1)}
+  x:=&r.slots[(r.head+i)%len(r.slots)]
+  payload:=x.Payload.Bytes()
+  r.view[i]=Packet{Association:x.Association,Sequence:x.Sequence,Address:x.Address[:x.AddressLen],Payload:payload}
+  filled=i+1
+  return len(payload)
+ })
+ r.viewFull+=uint64(r.count);r.viewSelected+=uint64(n);r.viewCalls++
+ }''')
+# The zero-credit and malformed-cursor conservative fallbacks can leave an
+# unvisited prefix; populate that suffix with the existing snapshot loop.
+edit(p,'for i := 0; i < n; i++ {\n\t\t\tx := &r.slots[(r.head+i)%len(r.slots)]','for i := filled; i < n; i++ {\n\t\t\tx := &r.slots[(r.head+i)%len(r.slots)]')
+edit(p,'directRejectReason [5]uint64','directRejectReason [5]uint64\n viewFull,viewSelected,viewCalls uint64')
+edit(p,'if r.admitted != 0 || r.waits != 0 {','''if r.viewCalls!=0{fmt.Fprintf(os.Stderr,"MQVIEW full=%d selected=%d calls=%d\\n",r.viewFull,r.viewSelected,r.viewCalls)}
+ if r.admitted != 0 || r.waits != 0 {''')
+# Avoid growing/checking the three packetizer scratch arrays on every packet
+# when the existing workspace suffices. Clear only written borrowed views.
+p=B/'batch_linux.go'
+edit(p,'b.reserve(n + 1)','if n>=len(b.parts){b.reserve(n+1)}')
+edit(p,'defer func() { clear(b.parts[:]) }()','')
+edit(p,'if e != nil || n == 0 {\n\t\treturn transport.SendResult{}, e\n\t}', '''defer clear(b.parts[:n])
+ if e != nil || n == 0 {return transport.SendResult{},e}''')
+new(B/'group_view.go',r'''//go:build linux && (amd64 || arm64)
+package tuicbridge
+
+import "mirzaquic/purego/tuicwire"
+
+// A full application datagram needs at least its payload plus one TUIC
+// header. QUIC protection, framing and later fragments can only add bytes.
+// This is an upper bound on the candidate count, NOT a new send policy.
+// Keep the first candidate even for a zero budget so the existing owner
+// can report its true block reason, handle errors, and preserve the cursor.
+func groupViewPrefix(count int,c Cursor,budget uint64,payloadLen func(int)int)int{
+ if count<=0{return 0}
+ if c.packet!=0{return count}
+ if budget==0{return 1}
+ var lower uint64
+ for i:=0;i<count;i++{
+  size:=payloadLen(i)
+  if i==0&&c.fragment!=0{
+   if c.chunk<=0||c.fragment<0||c.fragment>size/c.chunk{return count}
+   size-=c.fragment*c.chunk
+  }
+  lower+=uint64(size)+uint64(tuicwire.FixedPacketHeader+1)
+  if lower>=budget{return i+1}
+ }
+ return count
+}
+''')
+new(B/'group_view_test.go',r'''//go:build linux && (amd64 || arm64)
+package tuicbridge
+import("testing";"bytes";"math/rand")
+func TestGroupAdmissionViewPrefixEquivalence(t *testing.T){
+ rng:=rand.New(rand.NewSource(42));addr:=[]byte{1,127,0,0,1,0,53}
+ for k:=0;k<200;k++{
+  p:=make([]Packet,1+rng.Intn(80));for i:=range p{size:=rng.Intn(5000);if i%17==0{size=0};p[i]=Packet{Association:1,Sequence:uint16(i),Address:addr,Payload:bytes.Repeat([]byte{byte(i)},size)}}
+  var cursor Cursor;var orig,small Batch
+  wire:=func(n int)uint64{return uint64(n+32)}
+  // Some trials start in the middle of a fragmented datagram.
+  if k%2==0{p[0].Payload=make([]byte,3500);n,e:=orig.prepareGroup(p,cursor,1200,100000,wire);if e!=nil||n==0{t.Fatal(n,e)};if e=orig.commit(&cursor,n,1);e!=nil{t.Fatal(e)};clear(orig.parts[:n])}
+  for _,budget:=range []uint64{0,1,1100,1200,5000,100000,2000000}{
+   n:=groupViewPrefix(len(p),cursor,budget,func(i int)int{return len(p[i].Payload)})
+   if n<1||n>len(p){t.Fatal(n)}
+   a,e:=orig.prepareGroup(p,cursor,1200,budget,wire);b,f:=small.prepareGroup(p[:n],cursor,1200,budget,wire)
+   if a!=b||(e==nil)!=(f==nil){t.Fatal(k,budget,n,a,b,e,f)}
+   for i:=0;i<a;i++{if orig.after[i]!=small.after[i]||!bytes.Equal(orig.parts[i].Header,small.parts[i].Header)||!bytes.Equal(orig.parts[i].Payload,small.parts[i].Payload){t.Fatal("changed fragment/commit cursor",k,budget,i)}}
+   clear(orig.parts[:a]);clear(small.parts[:b])
+  }
+ }
+}
+''')
+# Diagnostic-only CPU profile. No listener or extra port; ordinary runs do
+# not start a profiler. run() returns on graceful SIGTERM and flushes file.
+p=ROOT/'sing-box/cmd/sing-box/cmd_run.go'
+edit(p,'func run() error {','''func run() error {
+ stopProfile,profileErr:=mqStartCPUProfile();if profileErr!=nil{return profileErr};defer stopProfile()''')
+new(ROOT/'sing-box/cmd/sing-box/mq_cpu_profile.go',r'''package main
+import("os";"runtime/pprof")
+func mqStartCPUProfile()(func(),error){
+ path:=os.Getenv("MQ_CPU_PROFILE");if path==""{return func(){},nil}
+ f,e:=os.OpenFile(path,os.O_CREATE|os.O_EXCL|os.O_WRONLY,0600);if e!=nil{return nil,e}
+ if e=pprof.StartCPUProfile(f);e!=nil{_ = f.Close();return nil,e}
+ return func(){pprof.StopCPUProfile();_ = f.Close()},nil
+}
+''')
+
 # All anchors validated before writing. gofmt is also a Go parser check.
 for p,s in files.items():p.write_text(s)
 sp.check_call(['gofmt','-w',*[str(p) for p in files]])
