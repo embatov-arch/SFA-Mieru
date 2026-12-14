@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Apply after unified-stream.py. Reuse its StreamPort/Conn for HTTP/3 CONNECT.
-Experimental paired profile. Do not remove quic-go for other protocols.
-"""
+"""Shared MirzaQUIC STREAM and deadline implementation for TUIC."""
 from pathlib import Path
 import subprocess as sp
 import re
 R=Path(__file__).resolve().parent.parent
-SB=R/'sing-box';CORE=R/'modules/mirzaquic-purego';T=CORE/'transport';P=SB/'protocol/tuic';N=SB/'protocol/naive';C=SB/'common/mirzaquic'
+SB=R/'sing-box';CORE=R/'modules/mirzaquic-purego';T=CORE/'transport';P=SB/'protocol/tuic';C=SB/'common/mirzaquic'
 F={}
 def get(p):return F[p] if p in F else p.read_text()
 def replace(p,a,b,n=1):
@@ -98,44 +96,6 @@ func (c *StreamPort) writeParts(ctx context.Context,id int64,parts [][]byte,own 
  };return total,nil
 }
 '''+s[b:]
-# Install native application adapter only for MirzaQUIC-tagged builds.
-for name in ['mirza_native_api.go','mirza_h3.go','mirza_h3_inbound.go']:
- new(N/name,(R/'modules/mirza-naive-overlay'/name).read_text())
-p=N/'inbound.go'
-replace(p,'http3Server, err := ConfigureHTTP3ListenerFunc(n.ctx, n.logger, n.listener, n, n.tlsConfig, n.options)','''var http3Server io.Closer;var err error
-  if startNativeNaiveServer!=nil{http3Server,err=startNativeNaiveServer(n)}else{http3Server,err=ConfigureHTTP3ListenerFunc(n.ctx,n.logger,n.listener,n,n.tlsConfig,n.options)}''')
-# No Cronet QUIC instance when native mode is selected. HTTP/2 remains Cronet.
-p=N/'outbound.go'
-replace(p,'\tclient       *cronet.NaiveClient','\tclient       *cronet.NaiveClient\n\tnative nativeNaiveClient')
-replace(p,'client, err := cronet.NewNaiveClient(cronet.NaiveClientOptions{','''var client *cronet.NaiveClient;var native nativeNaiveClient
- if options.QUIC&&newNativeNaiveClient!=nil{
-  native,err=newNativeNaiveClient(nativeNaiveConfig{ctx:ctx,dialer:outboundDialer,server:serverAddress,serverName:serverName,user:options.Username,password:options.Password,roots:trustedRootCertificates,cc:options.QUICCongestionControl,extra:extraHeaders,echEnabled:echEnabled,ech:echConfigList,concurrency:options.InsecureConcurrency,streamWin:uint64(options.ReceiveWindow.Value()),connWin:uint64(options.QUICSessionReceiveWindow.Value())})
- }else{client,err=cronet.NewNaiveClient(cronet.NaiveClientOptions{''')
-replace(p,'QUICSessionReceiveWindow: options.QUICSessionReceiveWindow.Value(),\n\t})','QUICSessionReceiveWindow: options.QUICSessionReceiveWindow.Value(),\n\t})}')
-replace(p,'client:  client,','client:  client,\n\t\tnative:native,')
-replace(p,'\terr := h.client.Start()',''' if h.native!=nil{if err:=h.native.Start();err!=nil{return err};scope.Add(h.native.Close);h.logger.Info("Naive HTTP/3 transport: MirzaQUIC");return nil}
- err := h.client.Start()''')
-replace(p,'h.client.CloseAllConnections()','h.closeAllTransportConnections()',3)
-F[p]=get(p)+'''
-func(h *Outbound) closeAllTransportConnections(){if h.native!=nil{h.native.CloseAllConnections()}else{h.client.CloseAllConnections()}}
-type nativeStreamConn struct{net.Conn;once sync.Once;onClose func()}
-func(c *nativeStreamConn) Close()error{e:=c.Conn.Close();c.once.Do(c.onClose);return e}
-func(c *nativeStreamConn) Upstream()any{return c.Conn}
-func(c *nativeStreamConn) ReaderReplaceable()bool{return true}
-func(c *nativeStreamConn) WriterReplaceable()bool{return true}
-'''
-replace(p,'conn, err := h.client.DialEarly(ctx, destination)','''if h.native!=nil{
-  conn,err:=h.native.Dial(ctx,destination);if err!=nil{h.releaseStream(keepSession);return nil,err}
-  return &nativeStreamConn{Conn:conn,onClose:func(){h.releaseStream(keepSession)}},nil
- }
- conn, err := h.client.DialEarly(ctx, destination)''')
-# Only Naive H3 skips application chunking once the eight required padding
-# records have been sent. Retain the 16-bit padding format itself.
-p=N/'inbound_conn.go'
-replace(p,'func (c *naiveConn) Write(p []byte) (n int, err error) {','''func (c *naiveConn) Write(p []byte) (n int, err error) {
- if c.writePadding>=paddingCount{if _,ok:=c.Conn.(interface{MQWriteDataBuffer(*buf.Buffer)error});ok{n,err=c.Conn.Write(p);return n,wrapError(err)}}''')
-replace(p,'func (c *naiveConn) WriteBuffer(buffer *buf.Buffer) error {','''func (c *naiveConn) WriteBuffer(buffer *buf.Buffer) error {
- if c.writePadding>=paddingCount{if w,ok:=c.Conn.(interface{MQWriteDataBuffer(*buf.Buffer)error});ok{return wrapError(w.MQWriteDataBuffer(buffer))}}''')
 # Deadline ownership is shared by STREAM and TUIC DATAGRAM. The original
 # move inadvertently hid the type and error helper from the TUIC package.
 # Export the single implementation and update all remaining TUIC consumers.
@@ -196,4 +156,4 @@ print('MQ_SHARED_DEADLINE_CONSUMERS='+','.join(sorted(changed)),flush=True)
 # Validate every anchor before writing any file; format only Go sources.
 for p,s in F.items():p.parent.mkdir(parents=True,exist_ok=True);p.write_text(s)
 sp.check_call(['gofmt','-w',*[str(p) for p in F if p.suffix=='.go']])
-print('MQ_NAIVE_H3_OVERLAY=APPLIED',flush=True)
+print('MQ_SHARED_STREAM_CONN=APPLIED',flush=True)

@@ -16,7 +16,13 @@ PY
 bash ci/.unified-apply.sh
 rm ci/.unified-apply.sh
 python3 ci/unified-stream.py
-python3 ci/naive-mirza.py
+python3 ci/shared-stream-conn.py
+
+# Require completely original Naive sources.
+git -C sing-box diff --exit-code HEAD -- protocol/naive
+test -z "$(git -C sing-box status --porcelain --untracked-files=all -- protocol/naive)"
+echo STOCK_NAIVE_SOURCE=OK
+
 # Disable trace hooks in the measured build, as in the preceding benchmark.
 python3 - <<'PY'
 from pathlib import Path
@@ -35,6 +41,6 @@ func DNSPhase(string,string,uint16) func(){return func(){}}
 ''')
 PY
 gofmt -w trace-deps/sing/common/mqtrace/{trace,phases}.go
-(cd sing-box; env -u GOMAXPROCS CGO_ENABLED=0 go build -mod=mod -tags with_quic,with_gvisor,with_mirzaquic_purego,with_naive_outbound,with_purego,tfogo_checklinkname0 -o ../dist/sing-box-naive-mirza ./cmd/sing-box)
-go version -m dist/sing-box-naive-mirza > dist/mirza-naive-build-info.txt
-sha256sum dist/sing-box-naive-mirza
+(cd sing-box; env -u GOMAXPROCS CGO_ENABLED=0 go build -mod=mod -tags with_quic,with_gvisor,with_mirzaquic_purego,with_naive_outbound,with_purego,tfogo_checklinkname0 -o ../dist/sing-box-tuic-mirza ./cmd/sing-box)
+go version -m dist/sing-box-tuic-mirza > dist/mirza-tuic-build-info.txt
+sha256sum dist/sing-box-tuic-mirza

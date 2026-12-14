@@ -1,4 +1,4 @@
-name: MirzaQUIC Naive HTTP3 build only
+name: MirzaQUIC TUIC with original Naive
 on:
   push:
     branches: [mirzaquic-naive-h3-b0c2b93]
@@ -27,13 +27,13 @@ jobs:
           cache: true
           cache-dependency-path: sing-box/go.sum
       - name: Build changed kernel once (no traffic tests)
-        run: bash ci/naive-mirza-build.sh
+        run: bash ci/tuic-mirza-build.sh
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mirza-naive-h3-build
+          name: mirza-tuic-stock-naive
           path: |
-            dist/sing-box-naive-mirza
-            dist/mirza-naive-build-info.txt
+            dist/sing-box-tuic-mirza
+            dist/mirza-tuic-build-info.txt
           if-no-files-found: warn
           retention-days: 7
