@@ -131,7 +131,7 @@ edit(p,'\tfor _, engine := range s.engines {\n\t\tgo engine.run()\n\t}', '''    
     }
     for _, engine := range s.engines { go engine.run() }''')
 p=tun/'stack_go_io_linux.go'
-edit(p,'ownsFd bool','ownsFd bool\n softWorker bool')
+regex(p,r'^([ \t]*)ownsFd[ \t]+bool[ \t]*$',r'\g<1>ownsFd bool\n\g<1>softWorker bool')
 edit(p,'\tqueues := make([]goPlatformIO, queueCount)', '''    if !nativeTun.multiQueue && mqSoftwareEnabled() && runtime.GOMAXPROCS(0)>1 {
         stack.mqSoftwareQueues=true
         queueCount=runtime.GOMAXPROCS(0)
@@ -145,7 +145,7 @@ edit(p,'func (o *goLinuxIO) start() error {','''func (o *goLinuxIO) start() erro
     if o.softWorker { return o.goPoller.open(-1) } // no competing reads from the shared descriptor''')
 # Actual TUN offload status. The existing per-packet fallback remains intact.
 edit(p,'o.device.transmitOffload.Store(true)','o.device.transmitOffload.Store(true)\n                o.device.stack.logger.Info("MQ_TUN_TCP_GSO_PROBE=PASS")')
-edit(p,'udpTransmitDisabled atomic.Bool','udpTransmitDisabled atomic.Bool\n mqUDPTransmitLogged atomic.Bool\n mqUDPReceiveLogged atomic.Bool')
+regex(p,r'^([ \t]*)udpTransmitDisabled[ \t]+atomic\.Bool[ \t]*$',r'\g<1>udpTransmitDisabled atomic.Bool\n\g<1>mqUDPTransmitLogged atomic.Bool\n\g<1>mqUDPReceiveLogged atomic.Bool')
 edit(p,'meta := goFrameMeta(virtioOptions)','meta := goFrameMeta(virtioOptions)\n if meta.gsoType==goUDPGSOType && o.device.mqUDPReceiveLogged.CompareAndSwap(false,true){o.device.stack.logger.Info("MQ_TUN_UDP_GRO=ACTIVE")}')
 edit(p,'errno := o.transmitFrame(segments[:end-index+1], meta)','errno := o.transmitFrame(segments[:end-index+1], meta)\n if errno==0 && end-index>1 && o.device.mqUDPTransmitLogged.CompareAndSwap(false,true){o.device.stack.logger.Info("MQ_TUN_UDP_GSO=ACTIVE")}')
 edit(p,'o.device.udpTransmitDisabled.Store(true)','if o.device.udpTransmitDisabled.CompareAndSwap(false,true){o.device.stack.logger.Info("MQ_TUN_UDP_GSO=UNAVAILABLE; using normal packet writes")}')
