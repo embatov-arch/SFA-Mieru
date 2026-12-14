@@ -41,7 +41,7 @@ type AdmissionLedger struct {
  current,next,stream,datagram,reading,peak uint64
  readGroups,readBytes uint64
  updates,zero,streamRes,datagramRes,grantChanges,budgetChanges uint64
- sendWindow,sendWindowZero uint64
+ sendWindow,sendWindowZero,readyLimit uint64
  freeSnapshot atomic.Uint64
 }
 // Preparation credit is a bounded storage horizon, not permission to send.
@@ -53,16 +53,26 @@ func groupPreparation(quantum uint64)(current,next uint64){
  next=min(quantum,ceiling-current)
  return
 }
-func(a *AdmissionLedger) freeLocked()uint64{
- limit:=a.current+a.next
+// Ready UDP has already crossed the ingress boundary. The owner may allow
+// it to occupy the same storage up to its congestion-window scale, never
+// beyond the existing safety ceiling. Pull-read preparation is unchanged.
+func groupReadyLimit(current,next,window uint64)uint64{
+ target:=current+next
+ if target==0{return 0}
+ return min(uint64(congestion.GroupMemorySafety),max(target,window))
+}
+func(a *AdmissionLedger) freeLocked()uint64{return a.freeForLocked(a.current+a.next)}
+func(a *AdmissionLedger) freeForLocked(limit uint64)uint64{
  if a.stream>=limit{return 0}
  if a.datagram>=limit-a.stream{return 0}
  free:=limit-a.stream-a.datagram
  if a.reading>=free{return 0};return free-a.reading
 }
 func(a *AdmissionLedger) update(current,next,stream uint64){a.updateWindow(current,next,stream,0)}
-func(a *AdmissionLedger) updateWindow(current,next,stream,sendWindow uint64){
+func(a *AdmissionLedger) updateWindow(current,next,stream,sendWindow uint64){a.updateReadyWindow(current,next,stream,sendWindow,current+next)}
+func(a *AdmissionLedger) updateReadyWindow(current,next,stream,sendWindow,window uint64){
  a.mu.Lock();defer a.mu.Unlock()
+ a.readyLimit=groupReadyLimit(current,next,window)
  a.sendWindow=sendWindow;if sendWindow==0{a.sendWindowZero++}
  a.updates++;if current+next==0{a.zero++}
  if a.current==current&&a.next==next&&a.stream==stream{return}
@@ -92,8 +102,12 @@ func(a *AdmissionLedger) ReserveDatagram(n uint64,atomicPayload bool)bool{
 }
 // Reserve an entire prefix under one lock, rather than one lock per packet.
 // The callback owns existing ring descriptors and returns the total charge.
-func(a *AdmissionLedger) ReserveDatagramGroup(prepare func(uint64,bool)uint64)uint64{
- a.mu.Lock();defer a.mu.Unlock();free:=a.freeLocked();if free==0{return 0}
+func(a *AdmissionLedger) ReserveDatagramGroup(prepare func(uint64,bool)uint64)uint64{return a.reserveDatagramGroup(false,prepare)}
+func(a *AdmissionLedger) ReserveReadyDatagramGroup(prepare func(uint64,bool)uint64)uint64{return a.reserveDatagramGroup(true,prepare)}
+func(a *AdmissionLedger) reserveDatagramGroup(ready bool,prepare func(uint64,bool)uint64)uint64{
+ a.mu.Lock();defer a.mu.Unlock();free:=a.freeLocked()
+ if ready{free=a.freeForLocked(a.readyLimit)}
+ if free==0{return 0}
  atomicPayload:=a.stream==0&&a.datagram==0&&a.reading==0
  n:=prepare(free,atomicPayload)
  if n>free&&(!atomicPayload||n>uint64(congestion.GroupMemorySafety)){panic("datagram group overcommit")}
@@ -148,21 +162,22 @@ var reportGroupGrant=os.Getenv("MQ_GRANT_SUMMARY")=="1"
 func(q *Session) reportGroupAdmission(){
  if !reportGroupGrant{return}
  a:=&q.groupAdmission;a.mu.Lock();defer a.mu.Unlock()
- fmt.Fprintf(os.Stderr,"MQGROUP_GRANT current=%d next=%d send_window=%d send_window_zero=%d pending_stream=%d pending_datagram=%d pending_read=%d read_groups=%d read_bytes=%d peak_staged=%d tx_storage_peak=%d group_owned_bytes=%d group_copied_bytes=%d updates=%d grant_changes=%d budget_changes=%d zero=%d stream_reservations=%d datagram_reservations=%d stream_groups=%d stream_packets=%d stream_max_group=%d datagram_groups=%d datagram_packets=%d datagram_max_group=%d quic_declared_lost=%d quic_spurious_ack=%d\n",a.current,a.next,a.sendWindow,a.sendWindowZero,a.stream,a.datagram,a.reading,a.readGroups,a.readBytes,a.peak,q.s.groupStoragePeak,q.s.groupOwnedBytes,q.s.groupCopiedBytes,a.updates,a.grantChanges,a.budgetChanges,a.zero,a.streamRes,a.datagramRes,q.s.streamGroups,q.s.streamPackets,q.s.streamMaxGroup,q.s.datagramGroups,q.s.datagramPackets,q.s.datagramMaxGroup,q.s.declaredLost,q.s.spuriousAck)
+ fmt.Fprintf(os.Stderr,"MQGROUP_GRANT current=%d next=%d send_window=%d send_window_zero=%d ready_limit=%d pending_stream=%d pending_datagram=%d pending_read=%d read_groups=%d read_bytes=%d peak_staged=%d tx_storage_peak=%d group_owned_bytes=%d group_copied_bytes=%d updates=%d grant_changes=%d budget_changes=%d zero=%d stream_reservations=%d datagram_reservations=%d stream_groups=%d stream_packets=%d stream_max_group=%d datagram_groups=%d datagram_packets=%d datagram_max_group=%d quic_declared_lost=%d quic_spurious_ack=%d\n",a.current,a.next,a.sendWindow,a.sendWindowZero,a.readyLimit,a.stream,a.datagram,a.reading,a.readGroups,a.readBytes,a.peak,q.s.groupStoragePeak,q.s.groupOwnedBytes,q.s.groupCopiedBytes,a.updates,a.grantChanges,a.budgetChanges,a.zero,a.streamRes,a.datagramRes,q.s.streamGroups,q.s.streamPackets,q.s.streamMaxGroup,q.s.datagramGroups,q.s.datagramPackets,q.s.datagramMaxGroup,q.s.declaredLost,q.s.spuriousAck)
 }
 ''')
 p=T/'session_linux.go'
 edit(p,'type Session struct {','type Session struct {\n groupAdmission AdmissionLedger')
 edit(p,'q.closed = reason','q.reportGroupAdmission()\n q.closed = reason')
 p=T/'admission_linux.go'
-edit(p,'type DatagramGrant struct {','type GroupGrant struct {\n Current,Next uint64\n Ledger *AdmissionLedger')
+edit(p,'type DatagramGrant struct {','type GroupGrant struct {\n Current,Next,ReadyLimit uint64\n Ledger *AdmissionLedger')
 edit(p,'const DatagramPrefetchSafety = congestion.GroupMemorySafety','type DatagramGrant = GroupGrant\n\nconst DatagramPrefetchSafety = congestion.GroupMemorySafety')
 # Preserve the legacy function signature for callers and unit tests, but
 # the active group path has only one preparation policy.
 regex(p,r'if congestion\.ControllerGroups \{\s*q\.publishIngressHint\(g\)\s*\}',r'''if congestion.ControllerGroups {
  g.Current,g.Next=groupPreparation(g.Quantum)
  g.PrefetchBytes=int(g.Current+g.Next)
- q.groupAdmission.updateWindow(g.Current,g.Next,q.pendingStreamBytes(),min(g.Quantum,g.Available))
+ g.ReadyLimit=groupReadyLimit(g.Current,g.Next,q.s.e.Window())
+ q.groupAdmission.updateReadyWindow(g.Current,g.Next,q.pendingStreamBytes(),min(g.Quantum,g.Available),q.s.e.Window())
  g.Ledger=&q.groupAdmission
  q.publishIngressHint(g)
  }''')
@@ -173,26 +188,29 @@ edit(p,'r.used -= r.charge(*x)','charge:=r.charge(*x)\n r.used -= charge\n relea
 edit(p,'for i := 0; i < retired; i++ {\n\t\t\tx := &r.slots[r.head]','var releasedCharge uint64\n for i := 0; i < retired; i++ {\n\t\t\tx := &r.slots[r.head]')
 edit(p,'c.packet = 0\n\t\tr.cursor = c','if r.ledger!=nil&&releasedCharge!=0{r.ledger.ReleaseDatagram(releasedCharge)}\n c.packet = 0\n\t\tr.cursor = c')
 edit(p,'n := 0\n\t\tfor total+n < len(p) {','''n := 0
+ rejectReason:=1 // grant unavailable before callback
  admit:=func(free uint64,atomicPayload bool)uint64{
+ rejectReason=0
  var charged uint64
  for total+n<len(p){''')
-edit(p,'if !r.canAdmit(charge) {\n\t\t\t\tbreak\n\t\t\t}','''if r.ledger==nil{if !r.canAdmit(charge){break}}else{
- if r.count>=r.slotLimit{break}
- if uint64(charge)>free-charged&&(!atomicPayload||n!=0||uint64(charge)>uint64(transport.DatagramPrefetchSafety)){break}
+edit(p,'if !r.canAdmit(charge) {\n\t\t\t\tbreak\n\t\t\t}','''if r.ledger==nil{if !r.canAdmit(charge){rejectReason=4;break}}else{
+ if r.count>=r.slotLimit{rejectReason=3;break}
+ if uint64(charge)>free-charged&&(!atomicPayload||n!=0||uint64(charge)>uint64(transport.DatagramPrefetchSafety)){rejectReason=2;break}
  }''')
 edit(p,'mqtrace.Mark(mqtrace.QuicQueued, x.Payload.Bytes())\n\t\t}\n\t\tr.admitted += uint64(n)','''mqtrace.Mark(mqtrace.QuicQueued, x.Payload.Bytes())
  charged+=uint64(charge)
- if r.ledger!=nil&&charged>=free{break}
+ if r.ledger!=nil&&charged>=free{rejectReason=2;break}
  }
  return charged
  }
- if r.ledger!=nil{r.ledger.ReserveDatagramGroup(admit)}else{admit(0,false)}
+ if r.ledger!=nil{if direct{r.ledger.ReserveReadyDatagramGroup(admit)}else{r.ledger.ReserveDatagramGroup(admit)}}else{admit(0,false)}
  r.admitted += uint64(n)''')
 edit(p,'r.used = 0','if r.ledger!=nil{r.ledger.ReleaseDatagram(uint64(r.used))}\n r.used = 0')
 # Revoke stale preparation credit before releasing a physically sent prefix.
 edit(p,'out, err := scratch.Send(q, now, r.view[:n], &c)','out, err := scratch.Send(q, now, r.view[:n], &c)\n if r.ledger!=nil&&(out.Accepted>0||err!=nil){r.publishGrant(q.DatagramAdmission())}')
 p=B/'owned_grant_linux.go'
 edit(p,'old := r.credit','old := r.credit\n if g.Ledger!=nil{r.ledger=g.Ledger}')
+edit(p,'r.slotLimit = max(r.count, r.credit/65+1)','r.slotLimit = max(r.count, r.credit/65+1)\n if g.Ledger!=nil{r.slotLimit=max(r.slotLimit,int(g.ReadyLimit)/65+1)}')
 edit(p,'if r.credit > old {','if r.credit > old || r.ledger!=nil&&r.ledger.Available()>0 {')
 edit(p,'if r.count >= r.slotLimit || r.credit <= 0 {','if r.count >= r.slotLimit || r.credit <= 0 {') # anchor check
 edit(p,'free := r.credit - r.used','free := r.credit - r.used\n if r.ledger!=nil{free=int(r.ledger.Available())}')
@@ -799,7 +817,7 @@ func(c *UDPNatConn) mqRunGranted(ctx context.Context,o N.ReadWaitOptions,sink N.
 # Unaccepted unreliable packets remain caller-owned; the adapter releases
 # them and records rejection, never stalls the common TUN engine on Grant.
 p=B/'owned_linux.go'
-edit(p,'ledger *transport.AdmissionLedger','ledger *transport.AdmissionLedger\n directCalls,directAccepted,directRejected uint64')
+edit(p,'ledger *transport.AdmissionLedger','ledger *transport.AdmissionLedger\n directCalls,directAccepted,directRejected uint64\n directRejectReason [5]uint64')
 edit(p,'func (w *BatchWriter) SubmitOwned(ctx context.Context, p []OwnedPacket) (int, error) {','''func (w *BatchWriter) SubmitOwned(ctx context.Context, p []OwnedPacket) (int,error) {
  return w.submitOwnedMode(ctx,p,false)
 }
@@ -807,20 +825,20 @@ func (w *BatchWriter) TrySubmitOwned(ctx context.Context,p []OwnedPacket)(int,er
  return w.submitOwnedMode(ctx,p,true)
 }
 func (w *BatchWriter) submitOwnedMode(ctx context.Context, p []OwnedPacket, direct bool) (int, error) {''')
-edit(p,'r.admitted += uint64(n)','''if direct{r.directCalls++;r.directAccepted+=uint64(n);r.directRejected+=uint64(len(p)-total-n)}
+edit(p,'r.admitted += uint64(n)','''if direct{r.directCalls++;r.directAccepted+=uint64(n);denied:=uint64(len(p)-total-n);r.directRejected+=denied;r.directRejectReason[rejectReason]+=denied}
  r.admitted += uint64(n)''')
 # The single attempt returns after publishing accepted ownership and waking
 # the owner. It must not enter the ordinary wait-for-room loop.
 edit(p,'\t\tif n == 0 {\n\t\t\tstart := time.Now()','''        if direct{return total,nil}
         if n == 0 {
             start := time.Now()''')
-edit(p,'if r.admitted != 0 || r.waits != 0 {','''if r.directCalls!=0{fmt.Fprintf(os.Stderr,"MQDATAGRAM_DIRECT groups=%d accepted=%d rejected=%d\\n",r.directCalls,r.directAccepted,r.directRejected)}
+edit(p,'if r.admitted != 0 || r.waits != 0 {','''if r.directCalls!=0{fmt.Fprintf(os.Stderr,"MQDATAGRAM_DIRECT groups=%d accepted=%d rejected=%d other=%d no_credit=%d prefix_credit=%d slots=%d legacy=%d\\n",r.directCalls,r.directAccepted,r.directRejected,r.directRejectReason[0],r.directRejectReason[1],r.directRejectReason[2],r.directRejectReason[3],r.directRejectReason[4])}
  if r.admitted != 0 || r.waits != 0 {''')
 files[p]=get(p)+r'''
 func(c *Client) TrySubmitOwned(ctx context.Context,p []OwnedPacket)(int,error){return c.writer.TrySubmitOwned(ctx,p)}
 func(w *BatchWriter) RecordDirectRejected(n int){
  if n<=0{return};w.mu.Lock();r:=w.owned;w.mu.Unlock();if r==nil{return}
- r.mu.Lock();r.directCalls++;r.directRejected+=uint64(n);r.mu.Unlock()
+ r.mu.Lock();r.directCalls++;r.directRejected+=uint64(n);r.directRejectReason[0]+=uint64(n);r.mu.Unlock()
 }
 func(c *Client) RecordDirectRejected(n int){c.writer.RecordDirectRejected(n)}
 '''
@@ -984,6 +1002,31 @@ func TestGroupAdmissionPrepareBlockedSend(t *testing.T){
  if !a.ReserveDatagram(100,false){t.Fatal("preparation denied at full flight")}
  calls:=f.calls;r,x:=e.Send(now,p[10:]);if x!=nil||r.Accepted!=0||r.Blocked!=CongestionWindow||f.calls!=calls{t.Fatal("preparation bypassed congestion control",r,x)}
  a.ReleaseDatagram(100)
+}
+''')
+
+new(T/'group_ready_udp_test.go',r'''//go:build linux && (amd64 || arm64)
+package transport
+import("testing";"mirzaquic/purego/congestion")
+func TestGroupAdmissionReadyUDP(t *testing.T){
+ a:=new(AdmissionLedger);a.updateReadyWindow(100,100,0,0,400)
+ if a.Available()!=200||a.readyLimit!=400{t.Fatal(a.Available(),a.readyLimit)}
+ if n:=a.ReserveDatagramGroup(func(free uint64,_ bool)uint64{return free});n!=200{t.Fatal(n)}
+ if a.Available()!=0{t.Fatal("pull credit exceeded")}
+ if n:=a.ReserveReadyDatagramGroup(func(free uint64,atomic bool)uint64{if free!=200||atomic{t.Fatal(free,atomic)};return free});n!=200{t.Fatal(n)}
+ if n:=a.ReserveReadyDatagramGroup(func(uint64,bool)uint64{t.Fatal("overcommit");return 0});n!=0{t.Fatal(n)}
+ a.updateReadyWindow(50,50,0,0,100);if a.Available()!=0||a.datagram!=400{t.Fatal("shrink discarded data")}
+ a.ReleaseDatagram(400);if a.Available()!=100{t.Fatal(a.Available())}
+ a.updateReadyWindow(0,0,0,0,1000);if n:=a.ReserveReadyDatagramGroup(func(uint64,bool)uint64{t.Fatal("zero grant");return 0});n!=0{t.Fatal(n)}
+}
+func TestGroupAdmissionReadyUDPCeiling(t *testing.T){
+ const ceiling=uint64(congestion.GroupMemorySafety)
+ a:=new(AdmissionLedger);a.updateReadyWindow(100,100,0,0,^uint64(0))
+ if a.readyLimit!=ceiling||a.Available()!=200{t.Fatal(a.readyLimit,a.Available())}
+ if n:=a.ReserveReadyDatagramGroup(func(free uint64,_ bool)uint64{return free});n!=ceiling{t.Fatal(n)}
+ if n:=a.reserveStream(1);n!=0{t.Fatal(n)}
+ a.ReleaseDatagram(ceiling)
+ if a.Available()!=200{t.Fatal(a.Available())}
 }
 ''')
 
