@@ -45,6 +45,7 @@ gofmt -w trace-deps/sing/common/mqtrace/{trace,phases}.go
 gofmt -w modules/mirzaquic-purego/stream/{rx,rx_reuse_test}.go
 (cd sing-box; CGO_ENABLED=0 go test -mod=mod mirzaquic/purego/stream -count=1)
 (cd sing-box; MQ_ALL_GRANTS=1 MQ_UNIFIED_GRANT=1 MQ_GRANT_OVERLAP=1 CGO_ENABLED=0 go test -mod=mod mirzaquic/purego/transport mirzaquic/purego/tuicbridge -run '^(TestGroupAdmission|TestControllerRawTUNQuantum)' -count=1)
+(cd sing-box; CGO_ENABLED=0 go test -mod=mod github.com/sagernet/sing/common/bufio -run '^TestMQReadyWrappedTCP$' -count=1)
 (cd sing-box; env -u GOMAXPROCS CGO_ENABLED=0 go build -mod=mod -tags with_quic,with_gvisor,with_mirzaquic_purego,with_naive_outbound,with_purego,tfogo_checklinkname0 -o ../dist/sing-box-tuic-mirza ./cmd/sing-box)
 go version -m dist/sing-box-tuic-mirza > dist/mirza-tuic-build-info.txt
 sha256sum dist/sing-box-tuic-mirza

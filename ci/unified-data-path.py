@@ -293,8 +293,10 @@ func copyGrantedStream(session *CopySession,destination N.ExtendedWriter,source 
  group,groupOK:=destination.(interface{MQReserveReadyGroup(int)(N.MQReadyGroup,error)})
  first:=true
  var blocks []*buf.Buffer
+ probe:=mqReadyStreamProbe(session.source)
+ if probe==nil{probe=mqReadyStreamProbe(source)}
  for{
-  ready:=mqReadyStreamBytes(session.source);if ready==0{ready=mqReadyStreamBytes(source)}
+  ready:=0;if probe!=nil{ready=probe()}
   var ticket N.MQReadyGroup
   var limit int
   var e error
@@ -542,22 +544,64 @@ type MQReadyGroup interface {
 new(F/'mq_ready_linux.go',r'''//go:build linux
 package bufio
 import(
+ "fmt"
+ "io"
  "net"
+ "os"
+ "syscall"
+ N "github.com/sagernet/sing/common/network"
  "golang.org/x/sys/unix"
 )
-func mqReadyStreamBytes(source any)int{
- if ready,ok:=source.(interface{MQStreamReadyBytes()int});ok{return max(0,ready.MQStreamReadyBytes())}
- if tcp,ok:=source.(*net.TCPConn);ok{
-  raw,e:=tcp.SyscallConn();if e!=nil{return 0};n:=0
-  e=raw.Control(func(fd uintptr){v,x:=unix.IoctlGetInt(int(fd),unix.TIOCINQ);if x==nil{n=max(0,v)}})
-  if e==nil{return n}
- };return 0
+// Only use a wrapper's explicitly replaceable reader or syscall interface.
+// Never replace the actual Read or bypass its handshake/accounting contract.
+func mqReadyStreamProbe(source any)func()int{
+ if source==nil{return nil}
+ report:=func(kind string){if os.Getenv("MQ_GRANT_SUMMARY")=="1"{fmt.Fprintf(os.Stderr,"MQSTREAM_READY source=%T probe=%s\n",source,kind)}}
+ if ready,ok:=source.(interface{MQStreamReadyBytes()int});ok{report("ready-interface");return func()int{return max(0,ready.MQStreamReadyBytes())}}
+ reader,ok:=source.(io.Reader);if !ok{return nil}
+ unwrapped:=N.UnwrapReader(reader)
+ if ready,ok:=unwrapped.(interface{MQStreamReadyBytes()int});ok{report("unwrapped-ready-interface");return func()int{return max(0,ready.MQStreamReadyBytes())}}
+ // Wait for socket readiness without consuming data. Only an actual TCPConn
+ // reached through replaceable wrappers may wait; other syscall readers may
+ // already have buffered application bytes and must remain advisory.
+ var raw syscall.RawConn
+ wait:=false
+ if tcp,ok:=unwrapped.(*net.TCPConn);ok{
+  var e error;raw,e=tcp.SyscallConn();if e!=nil{return nil};wait=true
+ }else{
+  _,raw=N.SyscallConnForRead(reader)
+  if raw==nil{return nil}
+  streamSocket:=false
+  if e:=raw.Control(func(fd uintptr){v,x:=unix.GetsockoptInt(int(fd),unix.SOL_SOCKET,unix.SO_TYPE);streamSocket=x==nil&&v==unix.SOCK_STREAM});e!=nil||!streamSocket{return nil}
+ }
+ if raw==nil{return nil}
+ if wait{report("tcp-readiness")}else{report("socket-advisory")}
+ return func()int{
+  n:=0
+  if !wait{
+   _=raw.Control(func(fd uintptr){v,e:=unix.IoctlGetInt(int(fd),unix.TIOCINQ);if e==nil{n=max(0,v)}});return n
+  }
+  e:=raw.Read(func(fd uintptr)bool{
+   v,x:=unix.IoctlGetInt(int(fd),unix.TIOCINQ);if x!=nil{return true};if v>0{n=v;return true}
+   // Zero can mean no input yet or EOF. PEEK is nonconsuming and distinguishes
+   // them; the real read below will deliver any terminal error/EOF.
+   var one [1]byte
+   for{
+    k,_,err:=unix.Recvfrom(int(fd),one[:],unix.MSG_PEEK|unix.MSG_DONTWAIT)
+    if err==unix.EINTR{continue};if err==unix.EAGAIN{return false}
+    if err==nil&&k>0{n=k;if size,x:=unix.IoctlGetInt(int(fd),unix.TIOCINQ);x==nil{n=max(n,size)}}
+    return true
+   }
+  });if e!=nil{return 0};return n
+ }
 }
 ''')
 new(F/'mq_ready_other.go',r'''//go:build !linux
 package bufio
-func mqReadyStreamBytes(source any)int{
- if ready,ok:=source.(interface{MQStreamReadyBytes()int});ok{return max(0,ready.MQStreamReadyBytes())};return 0
+import("io";N "github.com/sagernet/sing/common/network")
+func mqReadyStreamProbe(source any)func()int{
+ if ready,ok:=source.(interface{MQStreamReadyBytes()int});ok{return func()int{return max(0,ready.MQStreamReadyBytes())}}
+ if reader,ok:=source.(io.Reader);ok{if ready,ok:=N.UnwrapReader(reader).(interface{MQStreamReadyBytes()int});ok{return func()int{return max(0,ready.MQStreamReadyBytes())}}};return nil
 }
 ''')
 # Charge actual storage (one physical block, not a shortened slice). On a
@@ -743,6 +787,124 @@ func(c *UDPNatConn) mqRunGranted(ctx context.Context,o N.ReadWaitOptions,sink N.
  }
 }
 '''
+
+# No independent NAT staging queue for a selected native UDP writer. The
+# existing direct handoff tries the SAME transport admission ledger once.
+# Unaccepted unreliable packets remain caller-owned; the adapter releases
+# them and records rejection, never stalls the common TUN engine on Grant.
+p=B/'owned_linux.go'
+edit(p,'ledger *transport.AdmissionLedger','ledger *transport.AdmissionLedger\n directCalls,directAccepted,directRejected uint64')
+edit(p,'func (w *BatchWriter) SubmitOwned(ctx context.Context, p []OwnedPacket) (int, error) {','''func (w *BatchWriter) SubmitOwned(ctx context.Context, p []OwnedPacket) (int,error) {
+ return w.submitOwnedMode(ctx,p,false)
+}
+func (w *BatchWriter) TrySubmitOwned(ctx context.Context,p []OwnedPacket)(int,error){
+ return w.submitOwnedMode(ctx,p,true)
+}
+func (w *BatchWriter) submitOwnedMode(ctx context.Context, p []OwnedPacket, direct bool) (int, error) {''')
+edit(p,'r.admitted += uint64(n)','''if direct{r.directCalls++;r.directAccepted+=uint64(n);r.directRejected+=uint64(len(p)-total-n)}
+ r.admitted += uint64(n)''')
+# The single attempt returns after publishing accepted ownership and waking
+# the owner. It must not enter the ordinary wait-for-room loop.
+edit(p,'\t\tif n == 0 {\n\t\t\tstart := time.Now()','''        if direct{return total,nil}
+        if n == 0 {
+            start := time.Now()''')
+edit(p,'if r.admitted != 0 || r.waits != 0 {','''if r.directCalls!=0{fmt.Fprintf(os.Stderr,"MQDATAGRAM_DIRECT groups=%d accepted=%d rejected=%d\\n",r.directCalls,r.directAccepted,r.directRejected)}
+ if r.admitted != 0 || r.waits != 0 {''')
+files[p]=get(p)+r'''
+func(c *Client) TrySubmitOwned(ctx context.Context,p []OwnedPacket)(int,error){return c.writer.TrySubmitOwned(ctx,p)}
+func(w *BatchWriter) RecordDirectRejected(n int){
+ if n<=0{return};w.mu.Lock();r:=w.owned;w.mu.Unlock();if r==nil{return}
+ r.mu.Lock();r.directCalls++;r.directRejected+=uint64(n);r.mu.Unlock()
+}
+func(c *Client) RecordDirectRejected(n int){c.writer.RecordDirectRejected(n)}
+'''
+p=ROOT/'sing-box/protocol/tuic/mirza_owned_tx.go'
+edit(p,'func (p *mirzaPacketConn) mqWriteOwned(buffers []*buf.Buffer, destinations []M.Socksaddr) error {','''func (p *mirzaPacketConn) mqWriteOwned(buffers []*buf.Buffer,destinations []M.Socksaddr)error{
+ return p.mqWriteOwnedMode(buffers,destinations,false)
+}
+// Only selected direct packet writers expose this method. Ordinary UDP APIs
+// retain their previous blocking and deadline behavior.
+var mqDirectAdmission=os.Getenv("MQ_UNIFIED_GRANT")=="1"
+func(p *mirzaPacketConn) MQDirectReadyEnabled()bool{return mqOwnedTX&&mqControllerGroups&&mqDirectAdmission}
+func(p *mirzaPacketConn) MQWritePacketBatchReady(buffers []*buf.Buffer,destinations []M.Socksaddr)error{
+ if !p.MQDirectReadyEnabled(){return p.WritePacketBatch(buffers,destinations)}
+ return p.mqWriteOwnedMode(buffers,destinations,true)
+}
+func(s *mirzaSession) trySubmitOwned(ctx context.Context,p []mq.OwnedPacket)(int,error){
+ if s.serverWriter!=nil{return s.serverWriter.TrySubmitOwned(ctx,p)};return s.conn.TrySubmitOwned(ctx,p)
+}
+func(s *mirzaSession) rejectDirect(n int){if s.serverWriter!=nil{s.serverWriter.RecordDirectRejected(n)}else{s.conn.RecordDirectRejected(n)}}
+func (p *mirzaPacketConn) mqWriteOwnedMode(buffers []*buf.Buffer, destinations []M.Socksaddr,direct bool) error {''')
+edit(p,'p.wmu.Lock()\n\tdefer p.wmu.Unlock()','''if direct{
+  if !p.wmu.TryLock(){p.s.rejectDirect(len(buffers));return nil}
+ }else{p.wmu.Lock()}
+ defer p.wmu.Unlock()''')
+edit(p,'accepted, e := p.s.submitOwned(ctx, x.owned[:n])','''var accepted int;var e error
+ if direct{accepted,e=p.s.trySubmitOwned(ctx,x.owned[:n])}else{accepted,e=p.s.submitOwned(ctx,x.owned[:n])}''')
+edit(p,'if accepted != n {\n\t\t\treturn io.ErrShortWrite\n\t\t}','''if accepted != n {
+   // TrySubmitOwned accounts for the rejected suffix of this group. Any
+   // remaining groups (only a legacy workspace fallback) are also rejected.
+   if direct{if rest:=len(buffers)-pos-(n-accepted);rest>0{p.s.rejectDirect(rest)};return nil}
+   return io.ErrShortWrite
+  }''')
+p=ROOT/'sing-box/route/mq_direct.go'
+edit(p,'var ids []uint32','''// Do not unwrap or bypass a different batch writer: only the writer
+ // actually selected by CreatePacketBatchWriter may use this direct API.
+ readyWriter,readyOK:=writer.(interface{MQDirectReadyEnabled()bool;MQWritePacketBatchReady([]*buf.Buffer,[]M.Socksaddr)error})
+ readyOK=readyOK&&readyWriter.MQDirectReadyEnabled()
+ if readyOK{options.MQGrantSource=nil;if os.Getenv("MQ_GRANT_SUMMARY")=="1"{fmt.Fprintln(os.Stderr,"MQDATAGRAM_DIRECT attached=1")}}
+ var ids []uint32''')
+edit(p,'err := writer.WritePacketBatch(buffers, addresses)','''var err error
+ if readyOK{err=readyWriter.MQWritePacketBatchReady(buffers,addresses)}else{err=writer.WritePacketBatch(buffers,addresses)}''')
+# NAT's warning is rate-limited; report the actual cumulative queue-drop
+# counter once on shutdown instead of treating its first warning as a total.
+p=ROOT/'trace-deps/sing-tun/udp_nat.go'
+edit(p,'\t\ts.cleanup.clear()\n\t})\n\treturn nil\n}', '\t\ts.cleanup.clear()\n\t\ts.mqReportDrops()\n\t})\n\treturn nil\n}')
+p=ROOT/'trace-deps/sing-tun/mq_direct.go'
+files[p]=get(p)+r'''
+func(s *UDPNat) mqReportDrops(){if os.Getenv("MQ_GRANT_SUMMARY")=="1"{fmt.Fprintf(os.Stderr,"MQNAT_DROP_TOTAL packets=%d\n",s.droppedPackets.total.Load())}}
+'''
+# Count the complete accepted prefix and preserve caller ownership on
+# refusal. CI tests real generated bridge, not merely a stand-in ledger.
+new(B/'group_direct_test.go',r'''//go:build linux && (amd64 || arm64)
+package tuicbridge
+import("context";"testing";"time";"mirzaquic/purego/transport")
+func TestGroupAdmissionDirectPrefix(t *testing.T){
+ w:=NewBatchWriter();w.owned.enableGrant();if e:=w.Bind(func()error{return nil});e!=nil{t.Fatal(e)}
+ w.owned.publishGrant(transport.DatagramGrant{PrefetchBytes:4800,MTU:1200})
+ payloads:=make([]ownedTestPayload,6);packets:=make([]OwnedPacket,6)
+ for i:=range packets{payloads[i].data=make([]byte,1100);packets[i]=ownedTestPacket(&payloads[i])}
+ ctx,cancel:=context.WithTimeout(context.Background(),time.Second);defer cancel()
+ n,e:=w.TrySubmitOwned(ctx,packets);if e!=nil||n!=4{t.Fatal(n,e)}
+ if w.owned.directCalls!=1||w.owned.directAccepted!=4||w.owned.directRejected!=2{t.Fatal("wrong accounting")}
+ // Suffix must not be owned or released by the ring.
+ w.Closed(nil);for i:=range payloads{want:=int32(0);if i<n{want=1};if payloads[i].released.Load()!=want{t.Fatal(i)}}
+}
+func TestGroupAdmissionDirectZero(t *testing.T){
+ w:=NewBatchWriter();w.owned.enableGrant();if e:=w.Bind(func()error{return nil});e!=nil{t.Fatal(e)}
+ p:=&ownedTestPayload{data:make([]byte,1100)}
+ ctx,cancel:=context.WithTimeout(context.Background(),time.Second);defer cancel()
+ n,e:=w.TrySubmitOwned(ctx,[]OwnedPacket{ownedTestPacket(p)});if e!=nil||n!=0{t.Fatal(n,e)}
+ if w.owned.directRejected!=1||p.released.Load()!=0{t.Fatal("zero credit ownership")};w.Closed(nil)
+}
+''')
+new(F/'mq_ready_linux_test.go',r'''//go:build linux
+package bufio
+import("io";"net";"testing";"time")
+// A real TCP connection wrapped in the same transparent extended adapter.
+// Readiness waits for the first ready byte, does not consume, and detects EOF.
+func TestMQReadyWrappedTCP(t *testing.T){
+ l,e:=net.Listen("tcp4","127.0.0.1:0");if e!=nil{t.Fatal(e)};defer l.Close()
+ c,e:=net.Dial("tcp4",l.Addr().String());if e!=nil{t.Fatal(e)};defer c.Close()
+ peer,e:=l.Accept();if e!=nil{t.Fatal(e)};defer peer.Close()
+ _=peer.SetReadDeadline(time.Now().Add(time.Second));_=c.SetWriteDeadline(time.Now().Add(time.Second))
+ probe:=mqReadyStreamProbe(NewExtendedReader(peer));if probe==nil{t.Fatal("wrapped TCP probe missing")}
+ done:=make(chan error,1);go func(){_,e:=c.Write([]byte("abcdef"));done<-e}()
+ n:=probe();if n<=0||n>6{t.Fatal(n)}
+ b:=make([]byte,6);if _,e=io.ReadFull(peer,b);e!=nil||string(b)!="abcdef"{t.Fatal(e,string(b))};if e=<-done;e!=nil{t.Fatal(e)}
+ if e=c.Close();e!=nil{t.Fatal(e)};if n=probe();n!=0{t.Fatal("EOF",n)}
+}
+''')
 
 # All anchors validated before writing. gofmt is also a Go parser check.
 for p,s in files.items():p.write_text(s)
