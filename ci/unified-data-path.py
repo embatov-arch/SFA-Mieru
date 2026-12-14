@@ -41,12 +41,16 @@ type AdmissionLedger struct {
  current,next,stream,datagram,reading,peak uint64
  readGroups,readBytes uint64
  updates,zero,streamRes,datagramRes,grantChanges,budgetChanges uint64
+ sendWindow,sendWindowZero uint64
  freeSnapshot atomic.Uint64
 }
-func groupPreparation(quantum,available uint64)(current,next uint64){
+// Preparation credit is a bounded storage horizon, not permission to send.
+// A full congestion window may defer transmission without forbidding staging.
+// The two existing controller-sized turns share the unchanged memory ceiling.
+func groupPreparation(quantum uint64)(current,next uint64){
  ceiling:=uint64(congestion.GroupMemorySafety)
- current=min(quantum,available,ceiling)
- next=min(quantum,available-current,ceiling-current)
+ current=min(quantum,ceiling)
+ next=min(quantum,ceiling-current)
  return
 }
 func(a *AdmissionLedger) freeLocked()uint64{
@@ -56,8 +60,10 @@ func(a *AdmissionLedger) freeLocked()uint64{
  free:=limit-a.stream-a.datagram
  if a.reading>=free{return 0};return free-a.reading
 }
-func(a *AdmissionLedger) update(current,next,stream uint64){
+func(a *AdmissionLedger) update(current,next,stream uint64){a.updateWindow(current,next,stream,0)}
+func(a *AdmissionLedger) updateWindow(current,next,stream,sendWindow uint64){
  a.mu.Lock();defer a.mu.Unlock()
+ a.sendWindow=sendWindow;if sendWindow==0{a.sendWindowZero++}
  a.updates++;if current+next==0{a.zero++}
  if a.current==current&&a.next==next&&a.stream==stream{return}
  if a.current!=current||a.next!=next{a.grantChanges++}
@@ -142,7 +148,7 @@ var reportGroupGrant=os.Getenv("MQ_GRANT_SUMMARY")=="1"
 func(q *Session) reportGroupAdmission(){
  if !reportGroupGrant{return}
  a:=&q.groupAdmission;a.mu.Lock();defer a.mu.Unlock()
- fmt.Fprintf(os.Stderr,"MQGROUP_GRANT current=%d next=%d pending_stream=%d pending_datagram=%d pending_read=%d read_groups=%d read_bytes=%d peak_staged=%d tx_storage_peak=%d group_owned_bytes=%d group_copied_bytes=%d updates=%d grant_changes=%d budget_changes=%d zero=%d stream_reservations=%d datagram_reservations=%d stream_groups=%d stream_packets=%d stream_max_group=%d datagram_groups=%d datagram_packets=%d datagram_max_group=%d quic_declared_lost=%d quic_spurious_ack=%d\n",a.current,a.next,a.stream,a.datagram,a.reading,a.readGroups,a.readBytes,a.peak,q.s.groupStoragePeak,q.s.groupOwnedBytes,q.s.groupCopiedBytes,a.updates,a.grantChanges,a.budgetChanges,a.zero,a.streamRes,a.datagramRes,q.s.streamGroups,q.s.streamPackets,q.s.streamMaxGroup,q.s.datagramGroups,q.s.datagramPackets,q.s.datagramMaxGroup,q.s.declaredLost,q.s.spuriousAck)
+ fmt.Fprintf(os.Stderr,"MQGROUP_GRANT current=%d next=%d send_window=%d send_window_zero=%d pending_stream=%d pending_datagram=%d pending_read=%d read_groups=%d read_bytes=%d peak_staged=%d tx_storage_peak=%d group_owned_bytes=%d group_copied_bytes=%d updates=%d grant_changes=%d budget_changes=%d zero=%d stream_reservations=%d datagram_reservations=%d stream_groups=%d stream_packets=%d stream_max_group=%d datagram_groups=%d datagram_packets=%d datagram_max_group=%d quic_declared_lost=%d quic_spurious_ack=%d\n",a.current,a.next,a.sendWindow,a.sendWindowZero,a.stream,a.datagram,a.reading,a.readGroups,a.readBytes,a.peak,q.s.groupStoragePeak,q.s.groupOwnedBytes,q.s.groupCopiedBytes,a.updates,a.grantChanges,a.budgetChanges,a.zero,a.streamRes,a.datagramRes,q.s.streamGroups,q.s.streamPackets,q.s.streamMaxGroup,q.s.datagramGroups,q.s.datagramPackets,q.s.datagramMaxGroup,q.s.declaredLost,q.s.spuriousAck)
 }
 ''')
 p=T/'session_linux.go'
@@ -154,9 +160,9 @@ edit(p,'const DatagramPrefetchSafety = congestion.GroupMemorySafety','type Datag
 # Preserve the legacy function signature for callers and unit tests, but
 # the active group path has only one preparation policy.
 regex(p,r'if congestion\.ControllerGroups \{\s*q\.publishIngressHint\(g\)\s*\}',r'''if congestion.ControllerGroups {
- g.Current,g.Next=groupPreparation(g.Quantum,g.Available)
+ g.Current,g.Next=groupPreparation(g.Quantum)
  g.PrefetchBytes=int(g.Current+g.Next)
- q.groupAdmission.update(g.Current,g.Next,q.pendingStreamBytes())
+ q.groupAdmission.updateWindow(g.Current,g.Next,q.pendingStreamBytes(),min(g.Quantum,g.Available))
  g.Ledger=&q.groupAdmission
  q.publishIngressHint(g)
  }''')
@@ -354,7 +360,7 @@ import (
 )
 func TestGroupAdmissionShared(t *testing.T){
  a:=new(AdmissionLedger)
- c,n:=groupPreparation(100,160);if c!=100||n!=60{t.Fatal(c,n)};a.update(c,n,0)
+ a.update(100,60,0)
  if k:=a.reserveStream(80);k!=80{t.Fatal(k)}
  if !a.ReserveDatagram(60,false)||a.ReserveDatagram(21,false)||a.Available()!=20{t.Fatal("double grant",a.Available())}
  if k:=a.reserveStream(100);k!=20{t.Fatal(k)}
@@ -835,10 +841,7 @@ func(s *mirzaSession) trySubmitOwned(ctx context.Context,p []mq.OwnedPacket)(int
 }
 func(s *mirzaSession) rejectDirect(n int){if s.serverWriter!=nil{s.serverWriter.RecordDirectRejected(n)}else{s.conn.RecordDirectRejected(n)}}
 func (p *mirzaPacketConn) mqWriteOwnedMode(buffers []*buf.Buffer, destinations []M.Socksaddr,direct bool) error {''')
-edit(p,'p.wmu.Lock()\n\tdefer p.wmu.Unlock()','''if direct{
-  if !p.wmu.TryLock(){p.s.rejectDirect(len(buffers));return nil}
- }else{p.wmu.Lock()}
- defer p.wmu.Unlock()''')
+edit(p,'p.wmu.Lock()\n\tdefer p.wmu.Unlock()','''if !direct{p.wmu.Lock();defer p.wmu.Unlock()}''')
 edit(p,'accepted, e := p.s.submitOwned(ctx, x.owned[:n])','''var accepted int;var e error
  if direct{accepted,e=p.s.trySubmitOwned(ctx,x.owned[:n])}else{accepted,e=p.s.submitOwned(ctx,x.owned[:n])}''')
 edit(p,'if accepted != n {\n\t\t\treturn io.ErrShortWrite\n\t\t}','''if accepted != n {
@@ -903,6 +906,84 @@ func TestMQReadyWrappedTCP(t *testing.T){
  n:=probe();if n<=0||n>6{t.Fatal(n)}
  b:=make([]byte,6);if _,e=io.ReadFull(peer,b);e!=nil||string(b)!="abcdef"{t.Fatal(e,string(b))};if e=<-done;e!=nil{t.Fatal(e)}
  if e=c.Close();e!=nil{t.Fatal(e)};if n=probe();n!=0{t.Fatal("EOF",n)}
+}
+''')
+
+
+# Packet IDs remain association-local and wrap at 16 bits, as required by TUIC.
+# Direct unreliable writes do not acquire a lock that may be held during a
+# blocking legacy write. All writers allocate IDs from the same atomic counter.
+# The owned path takes an entire ID range with one atomic operation per group.
+p=ROOT/'sing-box/protocol/tuic/mirza_packet.go'
+if '"sync/atomic"' not in get(p):edit(p,'"sync"','"sync"\n "sync/atomic"')
+regex(p,r'(?m)^\s*seq\s+uint16\s*$','\n seq atomic.Uint32')
+src=get(p);src,count=re.subn(r'p\.seq\+\+\s*\n(\s*)([^\n]*Sequence:\s*)p\.seq\b',r'\1\2uint16(reserveMirzaPacketIDs(&p.seq,1)+1)',src);assert count==2,count;files[p]=src
+assert not re.search(r'(?<!&)\bp\.seq\b',get(p)), 'unconverted sequence reference'
+p=ROOT/'sing-box/protocol/tuic/mirza_owned_tx.go'
+edit(p,'for i := 0; i < n; i++ {','seqBase:=reserveMirzaPacketIDs(&p.seq,uint32(n))\n for i := 0; i < n; i++ {')
+regex(p,r'p\.seq\+\+\s*\n\s*slot\.Association', 'slot.Association')
+edit(p,'slot.Sequence = p.seq','slot.Sequence = uint16(seqBase+uint32(i)+1)')
+assert not re.search(r'(?<!&)\bp\.seq\b',get(p)), 'unconverted owned sequence reference'
+
+# The same helper is used by ordinary single writes and owned groups.
+files[ROOT/'sing-box/protocol/tuic/mirza_packet.go']=get(ROOT/'sing-box/protocol/tuic/mirza_packet.go')+r'''
+func reserveMirzaPacketIDs(seq *atomic.Uint32,n uint32)uint32{return seq.Add(n)-n}
+'''
+new(ROOT/'sing-box/protocol/tuic/mirza_sequence_test.go',r'''//go:build with_mirzaquic_purego && linux && (amd64 || arm64)
+package tuic
+import("sync";"sync/atomic";"testing")
+func TestMirzaPacketSequence(t *testing.T){
+ var seq atomic.Uint32;seq.Store(65534)
+ base:=reserveMirzaPacketIDs(&seq,3)
+ if uint16(base+1)!=65535||uint16(base+2)!=0||uint16(base+3)!=1{t.Fatal(base)}
+ seq.Store(0);var wg sync.WaitGroup;ids:=make(chan uint16,2048)
+ for i:=0;i<32;i++{wg.Add(1);go func(){defer wg.Done();base:=reserveMirzaPacketIDs(&seq,64);for k:=uint32(1);k<=64;k++{ids<-uint16(base+k)}}()};wg.Wait();close(ids)
+ seen:=make(map[uint16]bool);for id:=range ids{if seen[id]{t.Fatal("duplicate packet ID",id)};seen[id]=true};if len(seen)!=2048{t.Fatal(len(seen))}
+}
+''')
+
+# Isolated credit tests run with the actual generated ledger in CI. The
+# existing Engine test additionally checks blocked send and PTO exceptions.
+new(T/'group_prepare_test.go',r'''//go:build linux && (amd64 || arm64)
+package transport
+import("testing";"mirzaquic/purego/congestion")
+func TestGroupAdmissionPreparationIndependent(t *testing.T){
+ c,n:=groupPreparation(100);if c!=100||n!=100{t.Fatal(c,n)}
+ a:=new(AdmissionLedger);a.updateWindow(c,n,0,0)
+ if a.sendWindow!=0||a.sendWindowZero!=1||a.Available()!=200{t.Fatal(a.sendWindow,a.Available())}
+ if !a.ReserveDatagram(100,false){t.Fatal("full CWND must not prohibit bounded preparation")}
+ ticket:=a.reserveRead(80);if ticket==nil||ticket.Limit()!=80||a.Available()!=20{t.Fatal(ticket,a.Available())}
+ if a.ReserveDatagram(21,false){t.Fatal("overcommit")}
+ // Shrinking a preparation grant does not discard already reserved data.
+ a.updateWindow(0,0,0,0);if a.Available()!=0||a.ReserveDatagram(1,true){t.Fatal("zero preparation grant")}
+ ticket.Cancel();a.ReleaseDatagram(100)
+ a.updateWindow(c,n,0,50);if a.Available()!=200||a.sendWindow!=50{t.Fatal(a.Available(),a.sendWindow)}
+}
+func TestGroupAdmissionPreparationCeiling(t *testing.T){
+ const capBytes=uint64(congestion.GroupMemorySafety)
+ for _,q:=range []uint64{0,1,capBytes/2,capBytes-1,capBytes,^uint64(0)}{
+  c,n:=groupPreparation(q);if c+n>capBytes||c>q||n>q||c!=min(q,capBytes){t.Fatal(q,c,n)}
+ }
+}
+''')
+
+# Exercise the real engine as well: preparation never authorizes a send
+# through a full congestion window. No mock controller is used here.
+new(T/'group_prepare_engine_test.go',r'''//go:build linux && (amd64 || arm64)
+package transport
+import("testing";"time")
+func TestGroupAdmissionPrepareBlockedSend(t *testing.T){
+ f:=&fakeIO{limit:64};e,err:=New(f,100*time.Millisecond,0,settings());if err!=nil{t.Fatal(err)}
+ p:=packets(11);now:=time.Duration(0)
+ for i:=0;i<10;i++{
+  if at,ok:=e.pacer.Deadline();ok&&at>now{now=at}
+  r,x:=e.Send(now,p[i:i+1]);if x!=nil||r.Accepted!=1{t.Fatal(i,r,x)}
+ }
+ if e.Flight()!=12000||e.Window()!=12000{t.Fatal(e.Flight(),e.Window())}
+ c,n:=groupPreparation(e.Pacing().Quantum);a:=new(AdmissionLedger);a.updateWindow(c,n,0,0)
+ if !a.ReserveDatagram(100,false){t.Fatal("preparation denied at full flight")}
+ calls:=f.calls;r,x:=e.Send(now,p[10:]);if x!=nil||r.Accepted!=0||r.Blocked!=CongestionWindow||f.calls!=calls{t.Fatal("preparation bypassed congestion control",r,x)}
+ a.ReleaseDatagram(100)
 }
 ''')
 
