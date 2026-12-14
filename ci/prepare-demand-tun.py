@@ -56,9 +56,8 @@ p=tun/'stack_go_engine.go'
 edit(p,'if engineCount > 1 {','if engineCount > 1 || stack.mqSoftwareQueues {')
 regex(p,r'^(\s*mqLoans\s+\[\]\*mqFrameLoan)$',r'\1\n mqOwners map[mqAffinityKey]int\n mqPlans []mqFramePlan\n mqAssigned []int\n mqNextOwner int\n mqAffinityFrozen bool')
 edit(p,'e.mqDistribute(e.frames[:count])','if err:=e.mqDistribute(e.frames[:count],!drained);err!=nil{return err}')
-edit(p,'e.processParsed(buffer, ForwardFrameMeta{}, &parsed)\n\te.flushPacketUploads()', '''if e.stack.mqSoftwareQueues && e.mqIndex==0 && e.mqForwardReassembled(buffer.Bytes(),&parsed) {return}
-    e.processParsed(buffer, ForwardFrameMeta{}, &parsed)
-    e.flushPacketUploads()''')
+edit(p,'e.processParsed(buffer, ForwardFrameMeta{}, &parsed)', '''if e.stack.mqSoftwareQueues && e.mqIndex==0 && e.mqForwardReassembled(buffer.Bytes(),&parsed) {return}
+    e.processParsed(buffer, ForwardFrameMeta{}, &parsed)''')
 # Existing local dial selection is serialized by s.access. The reader also
 # publishes new owners under that lock. The slice is not changed on Close.
 
