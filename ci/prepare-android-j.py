@@ -32,32 +32,7 @@ edit('sing-box/protocol/mieru/outbound.go','\tc := mieruclient.NewClient()', '''
     c := mieruclient.NewClient()''')
 sp.check_call(['go','mod','edit','-require=github.com/enfein/mieru/v3@v3.38.0'],cwd=core)
 
-# Retain the original client implementation for explicitly unsupported TUIC
-# configurations. Never retry a failed authentication or TLS handshake.
-# Only this APK branch changes registration; Linux J remains exact.
-edit('sing-box/protocol/tuic/outbound.go','outbound.Register[option.TUICOutboundOptions](registry, C.TypeTUIC, NewMirzaOutbound)','outbound.Register[option.TUICOutboundOptions](registry, C.TypeTUIC, NewCompatibleTUICOutbound)')
-p=core/'protocol/tuic/mirza_outbound.go'
-s=p.read_text()
-assert 'func NewCompatibleTUICOutbound(' not in s
-s=s.replace('"os"\n','"os"\n\t"strings"\n',1)
-p.write_text(s+'''
-// Use native J for supported configs; preserve the stock TUIC client for
-// modes and options J explicitly cannot implement. No runtime fallback.
-func NewCompatibleTUICOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.TUICOutboundOptions) (adapter.Outbound,error) {
-    if options.UDPRelayMode == "quic" || options.UDPOverStream || options.ZeroRTTHandshake {
-        logger.Info("TUIC: using original transport for configured relay/0-RTT mode")
-        return NewOutbound(ctx,router,logger,tag,options)
-    }
-    out,err:=NewMirzaOutbound(ctx,router,logger,tag,options)
-    if err==nil{return out,nil}
-    reason:=err.Error()
-    if strings.HasPrefix(reason,"mirzaquic: TLS option ") || strings.HasPrefix(reason,"mirzaquic: QUIC override ") || reason=="mirzaquic: exactly one ALPN supported in this build" || reason=="mirzaquic: use a verified DNS server_name in this build" {
-        logger.Info("TUIC: using original transport for unsupported native configuration: ",reason)
-        return NewOutbound(ctx,router,logger,tag,options)
-    }
-    return nil,err
-}
-''')
+# No original TUIC fallback. The follow-up source preparation removes the old constructor.
 # Enable the same data-path switches used in J's passing Linux audit by
 # default on Android, without modifying process environment, host defaults,
 # logging, security settings, or non-Android tests. An explicit 0 still works.
