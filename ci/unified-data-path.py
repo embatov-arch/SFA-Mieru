@@ -226,8 +226,8 @@ p=B/'owned_grant_linux.go'
 edit(p,'old := r.credit','old := r.credit\n if g.Ledger!=nil{r.ledger=g.Ledger}')
 edit(p,'r.slotLimit = max(r.count, r.credit/65+1)','r.slotLimit = max(r.count, r.credit/65+1)\n if g.Ledger!=nil{r.slotLimit=max(r.slotLimit,int(g.ReadyLimit)/65+1)}')
 edit(p,'if r.credit > old {','if r.credit > old || r.ledger!=nil&&r.ledger.ReadyAvailable()>0 {')
-edit(p,'if r.count >= r.slotLimit || r.credit <= 0 {','if r.count >= r.slotLimit || r.credit <= 0 {') # anchor check
-edit(p,'free := r.credit - r.used','free := r.credit - r.used\n if r.ledger!=nil{free=int(r.ledger.Available())}')
+edit(p,'if r.credit <= 0 || r.count >= r.slotLimit {','if r.count >= r.slotLimit || (r.ledger==nil && r.credit <= 0) {')
+edit(p,'free := r.credit - r.used','free := r.credit - r.used\n if r.ledger!=nil{return readyUDPReadCount(maximum,r.slotLimit-r.count,r.mtu,r.ledger.ReadyAvailable())}')
 # Count the physical live block once (not just the payload slice). Descriptor
 # workspace high-water capacity is separately reported, not claimed as RSS.
 edit(p,'"time"','"time"\n "unsafe"')
@@ -1179,6 +1179,164 @@ func mqStartCPUProfile()(func(),error){
  return func(){pprof.StopCPUProfile();_ = f.Close()},nil
 }
 ''')
+
+# J: the receive-side hint uses storage availability, not send preparation.
+# The hint is NOT a reservation: the exact owned charge still enters the
+# same ledger, and the per-socket producer waits for space if necessary.
+new(B/'group_udp_read.go',r'''//go:build linux && (amd64 || arm64)
+package tuicbridge
+import "unsafe"
+func readyUDPReadCount(maximum,slots,mtu int,free uint64)int{
+ if maximum<=0||slots<=0||free==0{return 0}
+ // This is an upper read-turn hint, not a byte reservation. Actual charge
+ // is enforced atomically after read, including large packets and races.
+ charge:=uint64(max(1,mtu))+uint64(unsafe.Sizeof(OwnedPacket{}))
+ return min(maximum,slots,int(max(uint64(1),free/charge)))
+}
+''')
+new(B/'group_udp_read_test.go',r'''//go:build linux && (amd64 || arm64)
+package tuicbridge
+import("testing";"unsafe")
+func TestGroupAdmissionReadyReadHint(t *testing.T){
+ charge:=uint64(1452)+uint64(unsafe.Sizeof(OwnedPacket{}))
+ for _,x:=range []struct{maximum,slots int;free uint64;want int}{
+  {1024,2000,0,0},{1024,2000,charge-1,1},{1024,2000,charge*400,400},
+  {1024,3,charge*400,3},{1024,2000,charge*2000,1024},{0,1,charge,0},{1,0,charge,0},
+ }{if n:=readyUDPReadCount(x.maximum,x.slots,1452,x.free);n!=x.want{t.Fatal(x,n)}}
+}
+''')
+# Keep the original recv buffer capacity and packet boundaries. Transfer the
+# big backing allocation unchanged unless the retained block is >=4x the
+# requested payload+headroom. One measured copy trades CPU for storage.
+# Only the already-specialized Mirza granted Linux reader is changed.
+p=F/'packet_batch_grant_linux.go'
+edit(p,'w.mqOutBuffers[i] = w.buffers[i]','''b:=w.buffers[i]
+  if N.MQControllerGroups(){
+   old:=b.RawCap();b=mqCompactReadyPacket(w.options,b)
+   if b!=w.buffers[i]{w.mqCompactPackets++;w.mqCompactBytes+=uint64(b.Len());w.mqCompactSaved+=uint64(old-b.RawCap())}
+  }
+  w.mqOutBuffers[i]=b''')
+# N is already imported by the controller-groups overlay.
+new(F/'mq_udp_compact_linux.go',r'''//go:build linux
+package bufio
+import(
+ "github.com/sagernet/sing/common/buf"
+ N "github.com/sagernet/sing/common/network"
+)
+func mqCompactReadyPacket(o N.ReadWaitOptions,b *buf.Buffer)*buf.Buffer{
+ need:=max(1,b.Len())+o.FrontHeadroom+o.RearHeadroom
+ if need>b.RawCap()/4{return b}
+ small:=o.NewBufferSize(max(1,b.Len()))
+ // The pool may round up; never copy without a real backing-size gain.
+ if small.RawCap()>=b.RawCap(){small.Release();return b}
+ copy(small.Extend(b.Len()),b.Bytes())
+ o.PostReturn(small)
+ b.Release()
+ return small
+}
+''')
+p=F/'packet_batch_mmsg.go'
+edit(p,'type syscallPacketBatchReadWaiter struct {','type syscallPacketBatchReadWaiter struct {\n mqCompactPackets,mqCompactBytes,mqCompactSaved uint64')
+p=F/'packet_batch_grant_linux.go'
+# Stats live on the existing reader and are emitted only at flow close.
+edit(p,'descriptors_built=%d", w.mqSyscalls, w.mqRequested, w.mqReceived, w.mqBuilds)', 'descriptors_built=%d compact_packets=%d compact_bytes=%d compact_saved=%d", w.mqSyscalls, w.mqRequested, w.mqReceived, w.mqBuilds,w.mqCompactPackets,w.mqCompactBytes,w.mqCompactSaved)')
+new(F/'mq_udp_compact_linux_test.go',r'''//go:build linux
+package bufio
+import("bytes";"testing";N "github.com/sagernet/sing/common/network")
+func TestMQCompactReadyPacket(t *testing.T){
+ o:=N.ReadWaitOptions{FrontHeadroom:32,RearHeadroom:16}
+ for _,n:=range []int{0,1,1100,3500,10000}{
+  b:=o.NewBufferSize(16384);want:=bytes.Repeat([]byte{0x73},n)
+  copy(b.Extend(n),want);o.PostReturn(b);old:=b.RawCap()
+  x:=mqCompactReadyPacket(o,b)
+  if !bytes.Equal(x.Bytes(),want)||x.Start()<o.FrontHeadroom||x.FreeLen()<o.RearHeadroom{t.Fatal(n,"payload/headroom")}
+  if n==1100&&(x==b||x.RawCap()>=old){t.Fatal("not compacted",old,x.RawCap())}
+  if n==10000&&x!=b{t.Fatal("unnecessary copy")}
+  x.Release()
+ }
+}
+''')
+# Native QUIC already requests GSO and GRO on both endpoints. Report the
+# effective socket setup and real packet/syscall counters, not just flags.
+p=ROOT/'modules/mirzaquic-purego/netbatch/batch_linux.go'
+edit(p,'return b, enabled, nil','mqReportOffload(gso,gro,enabled)\n return b, enabled, nil')
+new(ROOT/'modules/mirzaquic-purego/netbatch/mq_offload_linux.go',r'''//go:build linux && (amd64 || arm64)
+package netbatch
+import("fmt";"os")
+func mqReportOffload(gso,gro,enabled bool){if os.Getenv("MQ_GRANT_SUMMARY")=="1"{fmt.Fprintf(os.Stderr,"MQSOCKET_OFFLOAD gso_requested=%t gro_requested=%t gro_enabled=%t\n",gso,gro,enabled)}}
+''')
+p=T/'loop_linux.go'
+edit(p,'return l.runSessions(ctx, h)','defer l.mqReportBatchIO()\n return l.runSessions(ctx,h)')
+new(T/'mq_batch_io_linux.go',r'''//go:build linux && (amd64 || arm64)
+package transport
+import("fmt";"os")
+func(l *Loop)mqReportBatchIO(){
+ if os.Getenv("MQ_GRANT_SUMMARY")!="1"{return};s,ok:=l.SharedBatchStats();if !ok{return}
+ fmt.Fprintf(os.Stderr,"MQSOCKET_IO send_calls=%d sent_packets=%d recv_calls=%d recv_packets=%d gso_messages=%d gso_packets=%d gro_packets=%d gso_fallbacks=%d\n",s.SendCalls,s.SentPackets,s.ReceiveCalls,s.ReceivedPackets,s.GSOMessages,s.GSOPackets,s.GROPackets,s.GSOFallbacks)
+}
+''')
+
+# Record effective TUN offload, fallback and the actual frames/syscalls.
+# Offload setup remains the kernel-supported upstream ioctl implementation.
+p=ROOT/'trace-deps/sing-tun/stack_go_io_linux.go'
+edit(p,'type goLinuxIO struct {','type goLinuxIO struct {\n mqIOStats mqTunIOCounters')
+edit(p,'offloadErr := setUDPOffload(nativeTun.rawFileDescriptor())','offloadErr := setUDPOffload(nativeTun.rawFileDescriptor())\n mqTunOffloadSetup(offloadErr)')
+edit(p,'func (o *goLinuxIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int, bool, error) {','''func (o *goLinuxIO) readBurst(frames []goFrame, options N.ReadWaitOptions) (int, bool, error) {
+ var mqReads,mqFrames,mqGSO uint64
+ if mqTunIOReport{defer func(){o.mqIOStats.reads.Add(mqReads);o.mqIOStats.frames.Add(mqFrames);o.mqIOStats.gso.Add(mqGSO)}()}''')
+edit(p,'n, _, errno := unix.RawSyscall(unix.SYS_READ, uintptr(o.tunFd), uintptr(unsafe.Pointer(&scratch[0])), uintptr(len(scratch)))','n, _, errno := unix.RawSyscall(unix.SYS_READ, uintptr(o.tunFd), uintptr(unsafe.Pointer(&scratch[0])), uintptr(len(scratch)))\n mqReads++')
+edit(p,'packet := scratch[:n]','packet := scratch[:n]\n mqFrames++')
+edit(p,'meta := goFrameMeta(virtioOptions)','meta := goFrameMeta(virtioOptions)\n if meta.gsoType==goUDPGSOType{mqGSO++}')
+edit(p,'func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) error {','''func (o *goLinuxIO) writePacketBatch(frames []goUDPFrame) error {
+ var mqWrites,mqWritten,mqCoalesced,mqFallback uint64
+ if mqTunIOReport{defer func(){o.mqIOStats.writes.Add(mqWrites);o.mqIOStats.written.Add(mqWritten);o.mqIOStats.coalesced.Add(mqCoalesced);o.mqIOStats.fallback.Add(mqFallback)}()}''')
+edit(p,'errno := o.transmitFrame(segments[:end-index+1], meta)','errno := o.transmitFrame(segments[:end-index+1], meta)\n mqWrites++\n if errno==0{mqWritten+=uint64(end-index);if end-index>1{mqCoalesced+=uint64(end-index)}}')
+edit(p,'o.device.udpTransmitDisabled.Store(true)','o.device.udpTransmitDisabled.Store(true)\n mqFallback++')
+edit(p,'func (o *goLinuxIO) close() error {','func (o *goLinuxIO) close() error {\n defer o.mqReportTunIO()')
+new(ROOT/'trace-deps/sing-tun/mq_io_linux.go',r'''//go:build linux
+package tun
+import("fmt";"os";"sync/atomic")
+var mqTunIOReport=os.Getenv("MQ_GRANT_SUMMARY")=="1"
+type mqTunIOCounters struct{reads,frames,gso,writes,written,coalesced,fallback atomic.Uint64}
+func mqTunOffloadSetup(e error){if mqTunIOReport{fmt.Fprintf(os.Stderr,"MQTUN_OFFLOAD udp_setup_ok=%t error=%v\n",e==nil,e)}}
+func(o *goLinuxIO)mqReportTunIO(){if !mqTunIOReport{return};s:=&o.mqIOStats;fmt.Fprintf(os.Stderr,"MQTUN_IO vnet_header=%t udp_tx_disabled=%t reads=%d frames=%d udp_gso_frames=%d write_calls=%d written_packets=%d coalesced_packets=%d fallbacks=%d\n",o.device.vnetHeader,o.device.udpTransmitDisabled.Load(),s.reads.Load(),s.frames.Load(),s.gso.Load(),s.writes.Load(),s.written.Load(),s.coalesced.Load(),s.fallback.Load())}
+''')
+
+# Feed the real read-buffer backing capacity to the same controller. This
+# avoids requesting 1024 x 16 KiB just because the wire MTU is small.
+# Read hints remain non-reserving, and actual admission is still atomic.
+p=B/'owned_grant_linux.go'
+edit(p,'func (r *ownedRing) readLimit(maximum int) int {','''func (r *ownedRing) readLimit(maximum int) int {return r.readLimitSized(maximum,0)}
+func (r *ownedRing) readLimitSized(maximum,storage int) int {''')
+edit(p,'readyUDPReadCount(maximum,r.slotLimit-r.count,r.mtu,r.ledger.ReadyAvailable())','readyUDPReadCount(maximum,r.slotLimit-r.count,max(r.mtu,storage),r.ledger.ReadyAvailable())')
+edit(p,'func (w *BatchWriter) IngressLimit(ctx context.Context, maximum int) (int, error) {','''func (w *BatchWriter) IngressLimit(ctx context.Context, maximum int) (int,error){return w.IngressLimitSized(ctx,maximum,0)}
+func (w *BatchWriter) IngressLimitSized(ctx context.Context, maximum,storage int) (int, error) {''')
+edit(p,'n := r.readLimit(maximum)','n := r.readLimitSized(maximum,storage)')
+files[p]=get(p)+r'''
+func(c *Client)IngressLimitSized(ctx context.Context,maximum,storage int)(int,error){return c.writer.IngressLimitSized(ctx,maximum,storage)}
+'''
+p=ROOT/'sing-box/protocol/tuic/mirza_read_grant.go'
+files[p]=get(p)+r'''
+func(p *mirzaPacketConn)MQReadGrantSized(maximum,storage int)(int,error){
+ if p.s.serverWriter!=nil{return p.s.serverWriter.IngressLimitSized(p.ctx,maximum,storage)}
+ return p.s.conn.IngressLimitSized(p.ctx,maximum,storage)
+}
+'''
+p=F/'packet_batch_mmsg.go'
+edit(p,'mqCompactPackets,mqCompactBytes,mqCompactSaved uint64','mqCompactPackets,mqCompactBytes,mqCompactSaved uint64\n mqReadStorage int')
+edit(p,'func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {','''func (w *syscallPacketBatchReadWaiter) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy bool) {
+ w.mqReadStorage=0''')
+p=F/'packet_batch_grant_linux.go'
+files[p]=get(p)+r'''
+func(w *syscallPacketBatchReadWaiter)MQReadStorageSize()int{
+ if w.mqReadStorage==0{b:=w.options.NewPacketBuffer();w.mqReadStorage=b.RawCap();b.Release()}
+ return w.mqReadStorage
+}
+'''
+p=F/'copy_direct.go'
+edit(p,'limit, err = grantWriter.MQReadGrant(maximum)','''if sw,ok:=grantWriter.(interface{MQReadGrantSized(int,int)(int,error)});ok{
+    if sr,ok:=source.(interface{MQReadStorageSize()int});ok{limit,err=sw.MQReadGrantSized(maximum,sr.MQReadStorageSize())}else{limit,err=grantWriter.MQReadGrant(maximum)}
+ }else{limit,err=grantWriter.MQReadGrant(maximum)}''')
 
 # All anchors validated before writing. gofmt is also a Go parser check.
 for p,s in files.items():p.write_text(s)
