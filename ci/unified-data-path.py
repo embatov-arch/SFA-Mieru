@@ -28,6 +28,7 @@ import (
  "fmt"
  "os"
  "sync"
+ "sync/atomic"
  "mirzaquic/purego/congestion"
 )
 
@@ -38,7 +39,8 @@ import (
 type AdmissionLedger struct {
  mu sync.Mutex
  current,next,stream,datagram,peak uint64
- updates,zero,streamRes,datagramRes uint64
+ updates,zero,streamRes,datagramRes,grantChanges,budgetChanges uint64
+ freeSnapshot atomic.Uint64
 }
 func groupPreparation(quantum,available uint64)(current,next uint64){
  ceiling:=uint64(congestion.GroupMemorySafety)
@@ -54,19 +56,23 @@ func(a *AdmissionLedger) freeLocked()uint64{
 }
 func(a *AdmissionLedger) update(current,next,stream uint64){
  a.mu.Lock();defer a.mu.Unlock()
- a.current,a.next,a.stream=current,next,stream
  a.updates++;if current+next==0{a.zero++}
+ if a.current==current&&a.next==next&&a.stream==stream{return}
+ if a.current!=current||a.next!=next{a.grantChanges++}
+ a.budgetChanges++
+ a.current,a.next,a.stream=current,next,stream
  a.peak=max(a.peak,a.stream+a.datagram)
+ a.publishFreeLocked()
 }
-func(a *AdmissionLedger) Available()uint64{
- a.mu.Lock();defer a.mu.Unlock();return a.freeLocked()
-}
+func(a *AdmissionLedger) publishFreeLocked(){a.freeSnapshot.Store(a.freeLocked())}
+// Advisory snapshot; reservations are still checked atomically under mu.
+func(a *AdmissionLedger) Available()uint64{return a.freeSnapshot.Load()}
 func(a *AdmissionLedger) reserveStream(n uint64)uint64{
  a.mu.Lock();defer a.mu.Unlock()
- n=min(n,a.freeLocked());if n!=0{a.stream+=n;a.streamRes++;a.peak=max(a.peak,a.stream+a.datagram)};return n
+ n=min(n,a.freeLocked());if n!=0{a.stream+=n;a.streamRes++;a.peak=max(a.peak,a.stream+a.datagram);a.publishFreeLocked()};return n
 }
 func(a *AdmissionLedger) releaseStream(n uint64){
- a.mu.Lock();defer a.mu.Unlock();if n>a.stream{panic("stream grant accounting")};a.stream-=n
+ a.mu.Lock();defer a.mu.Unlock();if n>a.stream{panic("stream grant accounting")};a.stream-=n;a.publishFreeLocked()
 }
 func(a *AdmissionLedger) ReserveDatagram(n uint64,atomicPayload bool)bool{
  a.mu.Lock();defer a.mu.Unlock()
@@ -74,7 +80,7 @@ func(a *AdmissionLedger) ReserveDatagram(n uint64,atomicPayload bool)bool{
  // One indivisible application datagram may need several wire fragments.
  // It cannot enter on a zero grant or when another payload is staged.
  if n==0||free==0||n>free&&(!atomicPayload||a.stream!=0||a.datagram!=0||n>uint64(congestion.GroupMemorySafety)){return false}
- a.datagram+=n;a.datagramRes++;a.peak=max(a.peak,a.stream+a.datagram);return true
+ a.datagram+=n;a.datagramRes++;a.peak=max(a.peak,a.stream+a.datagram);a.publishFreeLocked();return true
 }
 // Reserve an entire prefix under one lock, rather than one lock per packet.
 // The callback owns existing ring descriptors and returns the total charge.
@@ -83,16 +89,12 @@ func(a *AdmissionLedger) ReserveDatagramGroup(prepare func(uint64,bool)uint64)ui
  atomicPayload:=a.stream==0&&a.datagram==0
  n:=prepare(free,atomicPayload)
  if n>free&&(!atomicPayload||n>uint64(congestion.GroupMemorySafety)){panic("datagram group overcommit")}
- if n!=0{a.datagram+=n;a.datagramRes++;a.peak=max(a.peak,a.stream+a.datagram)};return n
+ if n!=0{a.datagram+=n;a.datagramRes++;a.peak=max(a.peak,a.stream+a.datagram);a.publishFreeLocked()};return n
 }
 func(a *AdmissionLedger) ReleaseDatagram(n uint64){
- a.mu.Lock();defer a.mu.Unlock();if n>a.datagram{panic("datagram grant accounting")};a.datagram-=n
+ a.mu.Lock();defer a.mu.Unlock();if n>a.datagram{panic("datagram grant accounting")};a.datagram-=n;a.publishFreeLocked()
 }
-func(q *Session) pendingStreamBytes()uint64{
- var n uint64
- for _,s:=range q.s.streams{if !s.tx.Done()&&s.tx.Sent()>s.fresh{n+=s.tx.Sent()-s.fresh}}
- return n
-}
+func(q *Session) pendingStreamBytes()uint64{return q.s.pendingFresh}
 func GroupAdmissionEnabled()bool{return congestion.ControllerGroups}
 func(q *Session) StreamReadLimit(id uint64,maximum int)(int,error){
  a,e:=q.WriteAvailable(id);if e!=nil{return 0,e}
@@ -109,7 +111,7 @@ var reportGroupGrant=os.Getenv("MQ_GRANT_SUMMARY")=="1"
 func(q *Session) reportGroupAdmission(){
  if !reportGroupGrant{return}
  a:=&q.groupAdmission;a.mu.Lock();defer a.mu.Unlock()
- fmt.Fprintf(os.Stderr,"MQGROUP_GRANT current=%d next=%d pending_stream=%d pending_datagram=%d peak_staged=%d updates=%d zero=%d stream_reservations=%d datagram_reservations=%d stream_groups=%d stream_packets=%d stream_max_group=%d datagram_groups=%d datagram_packets=%d datagram_max_group=%d quic_declared_lost=%d quic_spurious_ack=%d\n",a.current,a.next,a.stream,a.datagram,a.peak,a.updates,a.zero,a.streamRes,a.datagramRes,q.s.streamGroups,q.s.streamPackets,q.s.streamMaxGroup,q.s.datagramGroups,q.s.datagramPackets,q.s.datagramMaxGroup,q.s.declaredLost,q.s.spuriousAck)
+ fmt.Fprintf(os.Stderr,"MQGROUP_GRANT current=%d next=%d pending_stream=%d pending_datagram=%d peak_staged=%d updates=%d grant_changes=%d budget_changes=%d zero=%d stream_reservations=%d datagram_reservations=%d stream_groups=%d stream_packets=%d stream_max_group=%d datagram_groups=%d datagram_packets=%d datagram_max_group=%d quic_declared_lost=%d quic_spurious_ack=%d\n",a.current,a.next,a.stream,a.datagram,a.peak,a.updates,a.grantChanges,a.budgetChanges,a.zero,a.streamRes,a.datagramRes,q.s.streamGroups,q.s.streamPackets,q.s.streamMaxGroup,q.s.datagramGroups,q.s.datagramPackets,q.s.datagramMaxGroup,q.s.declaredLost,q.s.spuriousAck)
 }
 ''')
 p=T/'session_linux.go'
@@ -151,7 +153,7 @@ edit(p,'mqtrace.Mark(mqtrace.QuicQueued, x.Payload.Bytes())\n\t\t}\n\t\tr.admitt
  r.admitted += uint64(n)''')
 edit(p,'r.used = 0','if r.ledger!=nil{r.ledger.ReleaseDatagram(uint64(r.used))}\n r.used = 0')
 # Revoke stale preparation credit before releasing a physically sent prefix.
-edit(p,'out, err := scratch.Send(q, now, r.view[:n], &c)','out, err := scratch.Send(q, now, r.view[:n], &c)\n if r.ledger!=nil{r.publishGrant(q.DatagramAdmission())}')
+edit(p,'out, err := scratch.Send(q, now, r.view[:n], &c)','out, err := scratch.Send(q, now, r.view[:n], &c)\n if r.ledger!=nil&&(out.Accepted>0||err!=nil){r.publishGrant(q.DatagramAdmission())}')
 p=B/'owned_grant_linux.go'
 edit(p,'old := r.credit','old := r.credit\n if g.Ledger!=nil{r.ledger=g.Ledger}')
 edit(p,'if r.credit > old {','if r.credit > old || r.ledger!=nil&&r.ledger.Available()>0 {')
@@ -385,6 +387,94 @@ func TestTXSpanAcrossOwnedBlocks(t *testing.T){
  if e=x.Ack(0,6,false);e!=nil{t.Fatal(e)}
  out,e=x.AppendUnacked(nil,8,12);if e!=nil||string(out)!="ijkl"{t.Fatal(string(out),e)}
  x.Abort();if b.Used()!=0{t.Fatal(b.Used())}
+}
+''')
+
+
+# Shared raw TUN has not routed traffic yet. Size only the ready read turn
+# by the current controller quantum, NOT by momentary free CWND. Routed
+# admission is unchanged, so zero credit still stops the selected flow.
+p=T/'admission_linux.go'
+edit(p,'g.PrefetchBytes = min(g.PrefetchBytes, int(min(g.Quantum, uint64(DatagramPrefetchSafety))))','''if congestion.ControllerGroups {
+        g.PrefetchBytes = int(min(g.Quantum, uint64(DatagramPrefetchSafety)))
+        } else {
+        g.PrefetchBytes = min(g.PrefetchBytes, int(min(g.Quantum, uint64(DatagramPrefetchSafety))))
+        }''')
+edit(p,'q.ingressGrant.value.Store(v)','if q.ingressGrant.value.Load()!=v{q.ingressGrant.value.Store(v)}')
+p=T/'tun_quantum_test.go'
+# Previous test expects the old behavior when controller groups are disabled.
+# Test both policies regardless of the CI environment flag.
+edit(p,'import "testing"','import ("testing";"mirzaquic/purego/congestion")')
+edit(p,'g := DatagramGrant{PrefetchBytes: 960000, Quantum: 480000, MTU: 1200}','old:=congestion.ControllerGroups;defer func(){congestion.ControllerGroups=old}();congestion.ControllerGroups=false\n g := DatagramGrant{PrefetchBytes: 960000, Quantum: 480000, MTU: 1200}')
+edit(p,'g.Quantum = 0','congestion.ControllerGroups=true\n check(rawIngressGrantValue(g,true),400,480000)\n g.PrefetchBytes=0\n check(rawIngressGrantValue(g,true),400,480000)\n g.PrefetchBytes=240000\n g.Quantum = 0')
+
+# Count unsent STREAM bytes incrementally on the connection owner. Do not
+# include retransmission bytes or in-flight reliable storage in this budget.
+# Sender's standalone API/tests may directly Commit TX; tracking is enabled
+# only for Session, where all application writes go through Session.Write.
+p=T/'send_linux.go'
+edit(p,'type Sender struct {','type Sender struct {\n trackFresh bool\n pendingFresh uint64')
+edit(p,'func (s *Sender) flushSource(','func (s *Sender) advanceFresh(t *source,next uint64,kind uint8){\n if s.trackFresh&&kind==refStream{\n  delta:=next-t.fresh;if next<t.fresh||delta>s.pendingFresh{panic("fresh STREAM accounting")};s.pendingFresh-=delta\n };t.fresh=next\n}\nfunc (s *Sender) flushSource(')
+edit(p,'t.fresh = end','s.advanceFresh(t,end,kind)')
+edit(p,'t.fresh = next','s.advanceFresh(t,next,kind)')
+p=T/'session_linux.go'
+edit(p,'s.controlSent = q.controlAccepted','s.controlSent = q.controlAccepted\n s.trackFresh=true')
+edit(p,'return t.tx.Commit(b, fin, release)','if e:=t.tx.Commit(b,fin,release);e!=nil{return e};q.s.pendingFresh+=uint64(len(b));return nil')
+edit(p,'t.tx.Abort()\n\treturn nil','if src:=q.s.streams[id];src!=nil{q.s.advanceFresh(src,t.tx.Sent(),refStream)}\n t.tx.Abort()\n\treturn nil')
+# Clear only live Engine descriptors, not every slot retained from a large
+# previous turn. PN, crypto, congestion and accepted-prefix validation stay.
+p=T/'engine_linux.go'
+edit(p,'defer clear(e.tx[:])','defer func(){clear(e.tx[:n])}()')
+
+# A routed Go TUN TCP source knows how many contiguous bytes it can deliver
+# without waiting. Use this ready extent instead of forcing the entire
+# logical grant through the pool's physical size. For other sources retain
+# the existing read sizing; no artificial wait-to-fill and no extra buffer.
+p=ROOT/'trace-deps/sing-tun/stack_go_conn.go'
+files[p]=get(p)+r'''
+// MQStreamReadyBytes is an advisory snapshot for a routed reader. It does
+// not change TCP receive credit, consume data, or wait for a group to fill.
+func(c *GoConn) MQStreamReadyBytes()int{
+ tail:=c.consumedTail.Load();available:=c.receiveAvailable.Load()
+ if available<=tail{return 0}
+ return int(min(available-tail,uint64(^uint(0)>>1)))
+}
+'''
+p=F/'copy.go'
+edit(p,'maximum:=max(1,buf.MaxPooledBufferSize-options.FrontHeadroom-options.RearHeadroom)\n first:=true\n for{','''pooled:=max(1,buf.MaxPooledBufferSize-options.FrontHeadroom-options.RearHeadroom)
+ ready,hasReady:=session.source.(interface{MQStreamReadyBytes()int})
+ if !hasReady{ready,hasReady=source.(interface{MQStreamReadyBytes()int})}
+ first:=true
+ for{
+  maximum:=pooled
+  if hasReady{maximum=max(maximum,ready.MQStreamReadyBytes())}''')
+# These tests run with the actual core in CI; they cover both skip accounting
+# and fresh bytes across writes, partial send, abort and direct commits.
+new(T/'group_efficiency_test.go',r'''//go:build linux && (amd64 || arm64)
+package transport
+import("testing";"mirzaquic/purego/stream")
+func TestGroupAdmissionSnapshot(t *testing.T){
+ a:=new(AdmissionLedger);a.update(100,50,0);a.update(100,50,0)
+ if a.updates!=2||a.grantChanges!=1||a.budgetChanges!=1||a.Available()!=150{t.Fatal(a.updates,a.grantChanges,a.budgetChanges,a.Available())}
+ if a.reserveStream(50)!=50||a.Available()!=100{t.Fatal(a.Available())}
+ a.update(100,50,50);if a.budgetChanges!=1{t.Fatal(a.budgetChanges)}
+ a.update(100,50,20);if a.budgetChanges!=2||a.Available()!=130{t.Fatal(a.budgetChanges,a.Available())}
+ if !a.ReserveDatagram(100,false)||a.Available()!=30{t.Fatal(a.Available())}
+ a.ReleaseDatagram(100);if a.Available()!=130{t.Fatal(a.Available())}
+}
+func TestGroupAdmissionFreshAccounting(t *testing.T){
+ c,_:=stream.NewCredit(1000);b:=stream.NewBudget(1000);tx,_:=stream.NewTX(c,b,1000);tx2,_:=stream.NewTX(c,b,1000)
+ s:=&Sender{trackFresh:true,streams:make(map[uint64]*source)}
+ if e:=s.RegisterStream(0,tx);e!=nil{t.Fatal(e)};if e:=s.RegisterStream(4,tx2);e!=nil{t.Fatal(e)}
+ q:=&Session{s:s,streams:map[uint64]*appStream{0:{tx:tx},4:{tx:tx2}}}
+ if e:=q.Write(0,[]byte("abcdefghij"),false,nil);e!=nil{t.Fatal(e)}
+ if e:=q.Write(4,[]byte("123456"),false,nil);e!=nil{t.Fatal(e)}
+ if q.pendingStreamBytes()!=16{t.Fatal(q.pendingStreamBytes())}
+ s.advanceFresh(s.streams[0],4,refStream);if q.pendingStreamBytes()!=12{t.Fatal(q.pendingStreamBytes())}
+ if e:=tx.Ack(0,4,false);e!=nil{t.Fatal(e)};if q.pendingStreamBytes()!=12{t.Fatal("ACK must not double release",q.pendingStreamBytes())}
+ if e:=q.Reset(0,0);e!=nil{t.Fatal(e)};if q.pendingStreamBytes()!=6{t.Fatal(q.pendingStreamBytes())}
+ s.advanceFresh(s.streams[4],6,refStream);if q.pendingStreamBytes()!=0{t.Fatal(q.pendingStreamBytes())}
+ if e:=q.Write(4,nil,true,nil);e!=nil||q.pendingStreamBytes()!=0{t.Fatal(e,q.pendingStreamBytes())}
 }
 ''')
 

@@ -1,7 +1,7 @@
 name: MirzaQUIC TUIC with original Naive
 on:
   push:
-    branches: [mirzaquic-naive-h3-b0c2b93, mirzaquic-tuic-rx-479cf94, mirzaquic-tuic-unified-814dc63]
+    branches: [mirzaquic-naive-h3-b0c2b93, mirzaquic-tuic-rx-479cf94, mirzaquic-tuic-unified-814dc63, mirzaquic-tuic-groups-09d0699]
   workflow_dispatch:
 permissions:
   contents: read
