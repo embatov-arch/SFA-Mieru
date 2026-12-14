@@ -18,7 +18,7 @@ p=core/'protocol/tuic/outbound.go';s=read(p)
 assert s.count('func NewOutbound(')==1
 start=s.index('func NewOutbound(');end=s.index('func (h *Outbound) DialContext(',start)
 s=s[:start]+s[end:]
-for imp in ('time','github.com/sagernet/sing-box/common/dialer','github.com/sagernet/sing-box/common/tls','github.com/sagernet/sing-quic','github.com/sagernet/sing-quic/tuic','github.com/sagernet/sing/common','github.com/gofrs/uuid/v5'):
+for imp in ('time','github.com/sagernet/sing-box/common/dialer','github.com/sagernet/sing-box/common/tls','github.com/sagernet/sing-box/log','github.com/sagernet/sing-quic','github.com/sagernet/sing-quic/tuic','github.com/sagernet/sing/common','github.com/gofrs/uuid/v5'):
  pat=r'^\s*(?:qtls )?"'+re.escape(imp)+r'"\n';s,n=re.subn(pat,'\n',s,flags=re.M);assert n==1,(imp,n)
 assert 'NewCompatibleTUICOutbound' not in s
 write(p,s)
@@ -97,6 +97,57 @@ func (c *Client) cleanupIdleSessions(generation uint64) {
 }
 
 '''+s[b:])
+
+# Exercise the new one-shot timeout with real client sessions and net.Pipe.
+p=anytls/'mq_idle_deadline_test.go'
+assert not p.exists()
+write(p,'''package anytls
+
+import (
+    "net"
+    "testing"
+    "time"
+)
+
+func TestMQIdleDeadlineLifecycle(t *testing.T) {
+    c,err:=NewClient(ClientOptions{MinIdleSession:1})
+    if err!=nil {t.Fatal(err)}
+    defer c.Close()
+    c.idleTimeout=50*time.Millisecond
+    add:=func()*session {
+        a,b:=net.Pipe()
+        t.Cleanup(func(){b.Close()})
+        s:=newClientSession(c,a)
+        c.access.Lock()
+        c.sessions[s]=struct{}{}
+        c.access.Unlock()
+        c.releaseSession(s)
+        return s
+    }
+    first:=add()
+    c.access.Lock()
+    noTimer:=c.idleTimer==nil
+    c.access.Unlock()
+    if !noTimer {t.Fatal("timer for a retained idle session")}
+    second:=add()
+    select {
+    case <-first.done:
+    case <-time.After(3*time.Second):t.Fatal("idle session did not expire")
+    }
+    c.access.Lock()
+    count:=c.idleSessions.Len()
+    noTimer=c.idleTimer==nil
+    c.access.Unlock()
+    if count!=1 || !noTimer {t.Fatalf("retained count=%d, timer stopped=%v",count,noTimer)}
+    if second.IsClosed(){t.Fatal("retained session was closed")}
+    if got:=c.takeIdleSession();got!=second {t.Fatal("retained session not reusable")}
+    c.access.Lock()
+    noTimer=c.idleTimer==nil
+    c.access.Unlock()
+    if !noTimer {t.Fatal("timer for empty idle pool")}
+    if err:=second.Close();err!=nil {t.Fatal(err)}
+}
+''')
 
 # 3. Do not let the most recent TUIC session choose the raw shared TUN budget.
 # Retain the routed per-connection admission interface and dynamic groups.

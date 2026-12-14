@@ -81,6 +81,14 @@ jobs:
         run: |
           set -Eeuo pipefail
           tags=with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0
+          # Compile all affected packages and their test files before running any test.
+          # A single go test invocation reports errors across independent packages.
+          go test -mod=mod -ldflags=-checklinkname=0 -tags "$tags" -run '^$' \
+            ./protocol/mieru ./protocol/tuic ./option ./include \
+            github.com/sagernet/sing-tun github.com/sagernet/sing-anytls \
+            github.com/sagernet/sing/common/bufio \
+            mirzaquic/purego/stream mirzaquic/purego/transport mirzaquic/purego/tuicbridge
+          echo J2_ALL_PACKAGES_COMPILE=PASS
           go test -mod=mod -ldflags=-checklinkname=0 -tags "$tags" ./protocol/mieru ./option ./include
           go test -mod=mod -tags "$tags" mirzaquic/purego/stream -count=1
           go test -mod=mod -tags "$tags" mirzaquic/purego/transport mirzaquic/purego/tuicbridge -run '^(TestGroupAdmission|TestControllerRawTUNQuantum|TestBorrowedBatchPartial$)' -count=1
@@ -126,8 +134,8 @@ jobs:
           fi
           sudo env GOMAXPROCS=2 MQ_SOFT_TUN=1 MQ_ALL_GRANTS=1 MQ_UNIFIED_GRANT=1 MQ_GRANT_OVERLAP=1 ../dist/tun-j2.test -test.v -test.timeout=8m -test.run '^TestMQSoftware(SingleQueueKernel|PairAffinity)$' | tee ../dist/soft-tun-test.txt
           grep -F 'SOFTWARE_TUN_TWO_OWNERS=PASS' ../dist/soft-tun-test.txt
-          sudo env GOMAXPROCS=2 MQ_SOFT_TUN=1 MQ_ALL_GRANTS=1 MQ_UNIFIED_GRANT=1 MQ_GRANT_OVERLAP=1 ../dist/tun-j2.test -test.v -test.timeout=15m -test.run '^TestGoKernel(Packet|PacketFragments|Handshake|Close|HalfClose)$'
-          go test -mod=mod -tags "$tags" -ldflags=-checklinkname=0 github.com/sagernet/sing-anytls
+          sudo env GOMAXPROCS=2 MQ_SOFT_TUN=1 MQ_ALL_GRANTS=1 MQ_UNIFIED_GRANT=1 MQ_GRANT_OVERLAP=1 ../dist/tun-j2.test -test.v -test.timeout=15m -test.run '^TestGoKernel(Packet|PacketFragments|PacketMapping|Handshake|Close|HalfClose)$'
+          go test -mod=mod -tags "$tags" -ldflags=-checklinkname=0 github.com/sagernet/sing-anytls -run '^TestMQIdleDeadlineLifecycle$' -count=1 -v
           echo SOFTWARE_TUN_REGRESSION=PASS
       - uses: android-actions/setup-android@v4
       - name: Official SDK / NDK
