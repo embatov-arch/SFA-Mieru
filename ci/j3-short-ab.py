@@ -46,7 +46,14 @@ print("CPUS:",cpus)
 print(run(sb,"version"))
 print("PROTO APP RX_Mbps CLIENT_CPU SERVER_CPU PROXY_CPU IPERF_CPU Mbps/core LOSS")
 
-for proto in ("shadowsocks","tuic"):
+for proto,traffic in (
+    ("shadowsocks","tcp"),
+    ("tuic","tcp"),
+    ("shadowsocks","udp"),
+    ("tuic","udp")
+):
+    case=proto+"-"+traffic
+    print("CASE:",case,flush=True)
     c="j3-client"
     n="j3-server"
     procs=[]
@@ -54,7 +61,7 @@ for proto in ("shadowsocks","tuic"):
     logs=[]
 
     def start(ns,name,*a):
-        f=d/f"{proto}-{name}.log"
+        f=d/f"{case}-{name}.log"
         logs.append(f)
         with f.open("w") as out:
             p=s.Popen(["ip","netns","exec",ns,*a],
@@ -123,8 +130,8 @@ for proto in ("shadowsocks","tuic"):
             "outbounds":[out],
             "route":{"final":"proxy"}}
 
-        sf=d/f"{proto}-server.json"
-        cf=d/f"{proto}-client.json"
+        sf=d/f"{case}-server.json"
+        cf=d/f"{case}-client.json"
         sf.write_text(json.dumps(sc))
         cf.write_text(json.dumps(cc))
 
@@ -177,7 +184,7 @@ for proto in ("shadowsocks","tuic"):
             raise RuntimeError("TUN route missing")
 
         time.sleep(1.5)
-        for mode in ("tcp",):
+        for mode in (traffic,):
             p=start(n,mode,"iperf3","-s","-1","-J",
                     "-B","198.19.0.2")
             try:
@@ -206,7 +213,7 @@ for proto in ("shadowsocks","tuic"):
                 elapsed=time.monotonic()-t
                 x,y=ticks(client),ticks(server)
 
-                (d/f"{proto}-{mode}-result.json").write_text(r.stdout)
+                (d/f"{case}-{mode}-result.json").write_text(r.stdout)
 
                 j=json.loads(r.stdout)
                 if r.returncode or "error" in j:
@@ -217,7 +224,7 @@ for proto in ("shadowsocks","tuic"):
 
                 if rx is None:
                     p.wait(timeout=3)
-                    sj=json.loads((d/f"{proto}-{mode}.log").read_text())
+                    sj=json.loads((d/f"{case}-{mode}.log").read_text())
                     rx=sj["end"]["sum"]
 
                 speed=rx["bits_per_second"]/1e6
