@@ -19,6 +19,8 @@ python3 ci/unified-stream.py
 python3 ci/shared-stream-conn.py
 python3 ci/unified-data-path.py
 
+python3 ci/dns-fix.py
+
 # Require completely original Naive sources.
 git -C sing-box diff --exit-code HEAD -- protocol/naive
 test -z "$(git -C sing-box status --porcelain --untracked-files=all -- protocol/naive)"

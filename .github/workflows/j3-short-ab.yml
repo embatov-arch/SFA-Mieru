@@ -65,25 +65,11 @@ jobs:
             -tags with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0 \
             -o ../dist/sing-box-j3 ./cmd/sing-box
 
-      - name: TCP benchmark and conditional TUN diagnosis
+      - name: DNS regression
         run: |
-          if ! command -v iperf3; then
-            sudo apt-get update -qq
-            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3
-          fi
-          sudo modprobe tun || true
-          test -c /dev/net/tun
           set -o pipefail
-          sudo env \
-            MQ_DIRECT_PATH=1 \
-            MQ_TX_RING=1 \
-            MQ_UNIFIED_GRANT=1 \
-            MQ_ALL_GRANTS=1 \
-            MQ_GRANT_OVERLAP=1 \
-            MQ_TUN_QUANTUM=1 \
-            MQ_SOFT_TUN=1 \
-            GOMAXPROCS=2 \
-            python3 -u ci/j3-short-ab.py | tee dist/ab/summary.txt
+          cd sing-box
+          CGO_ENABLED=0 go test -mod=mod             -tags with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0             ./dns ./dns/transport             -run '^TestMirzaDNS' -count=1 -v             | tee ../dist/ab/summary.txt
 
       - name: Summary
         if: always()
