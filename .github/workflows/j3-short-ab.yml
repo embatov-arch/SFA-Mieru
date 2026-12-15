@@ -1,0 +1,98 @@
+name: J3 Full TUN TCP UDP Benchmark
+
+on:
+  push:
+    branches:
+      - 'mirzaquic-j3-tcp-udp-bench-*'
+
+permissions:
+  contents: read
+
+jobs:
+  benchmark:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          path: sing-box
+
+      - uses: actions/checkout@v4
+        with:
+          repository: SagerNet/sing-box-for-android
+          ref: c9ca21f80d058662ad023b7c4d5997cc621d8a5d
+          path: sing-box-for-android
+
+      - uses: actions/checkout@v4
+        with:
+          repository: enfein/mbox
+          ref: 1c5b39718ebcd05e6adb31f95246fbf056be9bd7
+          path: mbox
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.4'
+          cache: false
+
+      - name: Prepare J3
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('ci/tuic-mirza-build.sh').read_text()
+          m='(cd sing-box; CGO_ENABLED=0 go test -mod=mod mirzaquic/purego/stream -count=1)'
+          assert s.count(m)==1
+          Path('ci/.android-apply-j.sh').write_text(s[:s.index(m)])
+          PY
+          bash ci/.android-apply-j.sh
+          python3 ci/prepare-android-j.py
+          python3 ci/prepare-idle-software.py
+          python3 ci/prepare-demand-tun.py
+
+      - name: Build Linux J3
+        env:
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p dist/ab
+          cd sing-box
+          go build -mod=mod \
+            -tags with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0 \
+            -o ../dist/sing-box-j3 ./cmd/sing-box
+
+      - name: Four short benchmarks
+        run: |
+          if ! command -v iperf3; then
+            sudo apt-get update -qq
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y iperf3
+          fi
+          sudo modprobe tun || true
+          test -c /dev/net/tun
+          sudo env \
+            MQ_DIRECT_PATH=1 \
+            MQ_TX_RING=1 \
+            MQ_UNIFIED_GRANT=1 \
+            MQ_ALL_GRANTS=1 \
+            MQ_GRANT_OVERLAP=1 \
+            MQ_TUN_QUANTUM=1 \
+            MQ_SOFT_TUN=1 \
+            GOMAXPROCS=2 \
+            python3 -u ci/j3-short-ab.py | tee dist/ab/summary.txt
+
+      - name: Summary
+        if: always()
+        run: |
+          if test -f dist/ab/summary.txt; then
+            cat dist/ab/summary.txt >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: J3-TCP-UDP-results
+          path: dist/ab/
