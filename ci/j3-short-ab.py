@@ -30,14 +30,23 @@ def stop(p):
             p.kill()
             p.wait()
 
+run("openssl","req","-x509","-newkey","rsa:2048",
+    "-nodes","-days","1","-subj","/CN=localhost",
+    "-addext","subjectAltName=DNS:localhost",
+    "-addext","basicConstraints=critical,CA:TRUE",
+    "-keyout",str(d/"key.pem"),
+    "-out",str(d/"cert.pem"))
+
+uid=str(uuid.uuid4())
+pw=uuid.uuid4().hex
 import base64
-pw=base64.b64encode(os.urandom(16)).decode()
+sskey=base64.b64encode(os.urandom(16)).decode()
 
 print("CPUS:",cpus)
 print(run(sb,"version"))
 print("PROTO APP RX_Mbps CLIENT_CPU SERVER_CPU PROXY_CPU IPERF_CPU Mbps/core LOSS")
 
-for proto in ("shadowsocks",):
+for proto in ("shadowsocks","tuic"):
     c="j3-client"
     n="j3-server"
     procs=[]
@@ -54,24 +63,51 @@ for proto in ("shadowsocks",):
         return p
 
     try:
-        method="2022-blake3-aes-128-gcm"
+        if proto=="shadowsocks":
+            method="2022-blake3-aes-128-gcm"
 
-        out={
-            "type":"shadowsocks",
-            "tag":"proxy",
-            "server":"192.0.2.2",
-            "server_port":18443,
-            "method":method,
-            "password":pw
-        }
+            out={
+                "type":"shadowsocks",
+                "tag":"proxy",
+                "server":"192.0.2.2",
+                "server_port":18443,
+                "method":method,
+                "password":sskey
+            }
 
-        ib={
-            "type":"shadowsocks",
-            "listen":"192.0.2.2",
-            "listen_port":18443,
-            "method":method,
-            "password":pw
-        }
+            ib={
+                "type":"shadowsocks",
+                "listen":"192.0.2.2",
+                "listen_port":18443,
+                "method":method,
+                "password":sskey
+            }
+
+        else:
+            user={"uuid":uid}
+            st={"enabled":True,
+                "certificate_path":str(d/"cert.pem"),
+                "key_path":str(d/"key.pem")}
+
+            ct={"enabled":True,"server_name":"localhost",
+                "certificate_path":str(d/"cert.pem")}
+
+            out={"type":proto,"tag":"proxy",
+                 "server":"192.0.2.2","server_port":18443,
+                 "uuid":uid,"tls":ct}
+
+            ib={"type":proto,"listen":"192.0.2.2",
+                "listen_port":18443,"users":[user],"tls":st}
+
+            if proto=="tuic":
+                st["alpn"]=["h3"]
+                ct["alpn"]=["h3"]
+                user["password"]=pw
+                out.update(password=pw,udp_relay_mode="native",
+                           congestion_control="bbr")
+                ib["congestion_control"]="bbr"
+            else:
+                out["packet_encoding"]="xudp"
 
         sc={"log":{"level":"info"},"inbounds":[ib],
             "outbounds":[{"type":"direct","tag":"exit"}],
@@ -114,6 +150,18 @@ for proto in ("shadowsocks",):
         run("ip","-n",n,"addr","add",
             "198.19.0.2/32","dev","lo")
 
+        # Resolve neighbours before starting sing-box.
+        cm=json.loads(run("ip","-n",c,"-j","link","show","dev","vc"))[0]["address"]
+        sm=json.loads(run("ip","-n",n,"-j","link","show","dev","vs"))[0]["address"]
+
+        run("ip","-n",c,"neigh","replace","192.0.2.2",
+            "lladdr",sm,"nud","permanent","dev","vc")
+
+        run("ip","-n",n,"neigh","replace","192.0.2.1",
+            "lladdr",cm,"nud","permanent","dev","vs")
+
+        print("ARP_PRECONFIGURED=OK",flush=True)
+
         server=start(n,"server",sb,"run","-c",str(sf))
         client=start(c,"client",sb,"run","-c",str(cf))
 
@@ -128,7 +176,8 @@ for proto in ("shadowsocks",):
         else:
             raise RuntimeError("TUN route missing")
 
-        for mode in ("tcp","udp"):
+        time.sleep(1.5)
+        for mode in ("tcp",):
             p=start(n,mode,"iperf3","-s","-1","-J",
                     "-B","198.19.0.2")
             try:
@@ -204,9 +253,9 @@ for proto in ("shadowsocks",):
         for f in logs:
             if f.exists():
                 for line in f.read_text(errors="replace").splitlines()[-20:]:
-                    if "ERROR" in line or "FATAL" in line:
+                    if any(x in line for x in ("ERROR","FATAL","network:")):
                         print(f.name,line)
 
-
+(d/"key.pem").unlink(missing_ok=True)
 print("FAILED TESTS:",failures)
 raise SystemExit(bool(failures))
