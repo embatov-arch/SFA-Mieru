@@ -1,7 +1,7 @@
-name: SFA Android ARM64 - J3 demand-driven TUN
+name: SFA Android ARM64 - J3 DNS Fix
 on:
   push:
-    branches: [mirzaquic-android-j3-demand]
+    branches: [mirzaquic-android-j3-dns-fix]
   workflow_dispatch:
 permissions:
   contents: read
@@ -70,6 +70,9 @@ jobs:
           python3 ci/prepare-android-j.py
           python3 ci/prepare-idle-software.py
           python3 ci/prepare-demand-tun.py
+          cp ci/mirza_doh_isolation_test.go sing-box/dns/transport/
+          gofmt -w sing-box/dns/transport/mirza_doh_isolation_test.go
+          (cd sing-box; CGO_ENABLED=0 go test -mod=mod -tags with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0 ./dns ./dns/transport -run '^TestMirzaDNS' -count=1 -v)
           git -C sing-box diff --exit-code HEAD -- protocol/naive
           test -z "$(git -C sing-box status --porcelain --untracked-files=all -- protocol/naive)"
       - name: Host compilation and regression checks
@@ -202,20 +205,20 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 ci/apk-verify.py
-          mv dist/SFA-MirzaQUIC-1.15.0-alpha.17-arm64-v8a.apk dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk
+          mv dist/SFA-MirzaQUIC-1.15.0-alpha.17-arm64-v8a.apk dist/SFA-MirzaQUIC-J3-DNS-fix-arm64-v8a.apk
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           aapt=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
           test -n "$signer" && test -n "$aapt"
-          "$signer" verify --verbose --print-certs dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk | tee dist/signing.txt
-          "$aapt" dump badging dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk > dist/apk-badging.txt
-          grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='758'" dist/apk-badging.txt
-          sha256sum dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk > dist/SHA256SUMS
+          "$signer" verify --verbose --print-certs dist/SFA-MirzaQUIC-J3-DNS-fix-arm64-v8a.apk | tee dist/signing.txt
+          "$aapt" dump badging dist/SFA-MirzaQUIC-J3-DNS-fix-arm64-v8a.apk > dist/apk-badging.txt
+          grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='759'" dist/apk-badging.txt
+          sha256sum dist/SFA-MirzaQUIC-J3-DNS-fix-arm64-v8a.apk > dist/SHA256SUMS
           printf 'J_BASE=c10caf3d27ca31c9bb9bded23f2da8ef3b7a5b8c\nAPK_SOURCE=%s\n' "$GITHUB_SHA" > dist/build-info.txt
           echo APK_VERIFIED=PASS
       - uses: actions/upload-artifact@v4
         with:
-          name: SFA-MirzaQUIC-J3-demand-arm64-release
-          path: dist/SFA-MirzaQUIC-J3-demand-arm64-v8a.apk
+          name: SFA-MirzaQUIC-J3-DNS-fix-arm64-release
+          path: dist/SFA-MirzaQUIC-J3-DNS-fix-arm64-v8a.apk
           if-no-files-found: error
           compression-level: 0
           retention-days: 7

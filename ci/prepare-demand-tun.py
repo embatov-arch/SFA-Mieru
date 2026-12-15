@@ -372,8 +372,8 @@ for p in tun.glob('*.go'):
   if re.search(r'\.engines\b',line):raise RuntimeError(f'unreviewed engine slice reference: {p.name}: {line}')
 # Android application ID and signing remain exactly J2.
 p=root/'sing-box-for-android/version.properties'
-edit(p,'VERSION_CODE=757\n','VERSION_CODE=758\n')
-edit(p,'VERSION_NAME=1.15.0-alpha.17-mirzaquic-j2','VERSION_NAME=1.15.0-alpha.17-mirzaquic-j3-demand')
+edit(p,'VERSION_CODE=757\n','VERSION_CODE=759\n')
+edit(p,'VERSION_NAME=1.15.0-alpha.17-mirzaquic-j2','VERSION_NAME=1.15.0-alpha.17-mirzaquic-j3-dns-fix')
 sp.check_call(['gofmt','-w',*[str(p) for p in sorted(touched) if p.suffix=='.go']])
 for folder in (root/'sing-box',tun,root/'modules/mirzaquic-purego'):
  for f in folder.rglob('*.go'):
