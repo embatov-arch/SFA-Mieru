@@ -1,4 +1,4 @@
-name: J3 Full TUN TCP UDP Benchmark
+name: J3 Shadowsocks TCP UDP Benchmark
 
 on:
   push:

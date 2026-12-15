@@ -9,7 +9,6 @@ d=Path("dist/ab").resolve()
 sb=str(Path("dist/sing-box-j3").resolve())
 hz=os.sysconf("SC_CLK_TCK")
 failures=0
-failed=set()
 
 def run(*a):
     p=s.run(a,capture_output=True,text=True)
@@ -31,30 +30,14 @@ def stop(p):
             p.kill()
             p.wait()
 
-run("openssl","req","-x509","-newkey","rsa:2048",
-    "-nodes","-days","1","-subj","/CN=localhost",
-    "-addext","subjectAltName=DNS:localhost",
-    "-addext","basicConstraints=critical,CA:TRUE",
-    "-keyout",str(d/"key.pem"),
-    "-out",str(d/"cert.pem"))
-
-uid=str(uuid.uuid4())
-pw=uuid.uuid4().hex
+import base64
+pw=base64.b64encode(os.urandom(16)).decode()
 
 print("CPUS:",cpus)
-print(run("iperf3","--version"))
 print(run(sb,"version"))
 print("PROTO APP RX_Mbps CLIENT_CPU SERVER_CPU PROXY_CPU IPERF_CPU Mbps/core LOSS")
 
-for proto,soft in (
-    ("vless",1),("tuic",1),
-    ("vless",0),("tuic",0)
-):
-    if soft==0 and proto not in failed:
-        continue
-    os.environ["MQ_SOFT_TUN"]=str(soft)
-    case=f"{proto}-soft{soft}"
-    print("CASE:",case,flush=True)
+for proto in ("shadowsocks",):
     c="j3-client"
     n="j3-server"
     procs=[]
@@ -62,7 +45,7 @@ for proto,soft in (
     logs=[]
 
     def start(ns,name,*a):
-        f=d/f"{case}-{name}.log"
+        f=d/f"{proto}-{name}.log"
         logs.append(f)
         with f.open("w") as out:
             p=s.Popen(["ip","netns","exec",ns,*a],
@@ -71,30 +54,24 @@ for proto,soft in (
         return p
 
     try:
-        user={"uuid":uid}
-        st={"enabled":True,
-            "certificate_path":str(d/"cert.pem"),
-            "key_path":str(d/"key.pem")}
+        method="2022-blake3-aes-128-gcm"
 
-        ct={"enabled":True,"server_name":"localhost",
-            "certificate_path":str(d/"cert.pem")}
+        out={
+            "type":"shadowsocks",
+            "tag":"proxy",
+            "server":"192.0.2.2",
+            "server_port":18443,
+            "method":method,
+            "password":pw
+        }
 
-        out={"type":proto,"tag":"proxy",
-             "server":"192.0.2.2","server_port":18443,
-             "uuid":uid,"tls":ct}
-
-        ib={"type":proto,"listen":"192.0.2.2",
-            "listen_port":18443,"users":[user],"tls":st}
-
-        if proto=="tuic":
-            st["alpn"]=["h3"]
-            ct["alpn"]=["h3"]
-            user["password"]=pw
-            out.update(password=pw,udp_relay_mode="native",
-                       congestion_control="bbr")
-            ib["congestion_control"]="bbr"
-        else:
-            out["network"]="tcp"
+        ib={
+            "type":"shadowsocks",
+            "listen":"192.0.2.2",
+            "listen_port":18443,
+            "method":method,
+            "password":pw
+        }
 
         sc={"log":{"level":"info"},"inbounds":[ib],
             "outbounds":[{"type":"direct","tag":"exit"}],
@@ -110,8 +87,8 @@ for proto,soft in (
             "outbounds":[out],
             "route":{"final":"proxy"}}
 
-        sf=d/f"{case}-server.json"
-        cf=d/f"{case}-client.json"
+        sf=d/f"{proto}-server.json"
+        cf=d/f"{proto}-client.json"
         sf.write_text(json.dumps(sc))
         cf.write_text(json.dumps(cc))
 
@@ -151,7 +128,7 @@ for proto,soft in (
         else:
             raise RuntimeError("TUN route missing")
 
-        for mode in ("tcp",):
+        for mode in ("tcp","udp"):
             p=start(n,mode,"iperf3","-s","-1","-J",
                     "-B","198.19.0.2")
             try:
@@ -180,7 +157,7 @@ for proto,soft in (
                 elapsed=time.monotonic()-t
                 x,y=ticks(client),ticks(server)
 
-                (d/f"{case}-{mode}-result.json").write_text(r.stdout)
+                (d/f"{proto}-{mode}-result.json").write_text(r.stdout)
 
                 j=json.loads(r.stdout)
                 if r.returncode or "error" in j:
@@ -191,7 +168,7 @@ for proto,soft in (
 
                 if rx is None:
                     p.wait(timeout=3)
-                    sj=json.loads((d/f"{case}-{mode}.log").read_text())
+                    sj=json.loads((d/f"{proto}-{mode}.log").read_text())
                     rx=sj["end"]["sum"]
 
                 speed=rx["bits_per_second"]/1e6
@@ -202,20 +179,20 @@ for proto,soft in (
                 ic=e.get("cpu_utilization_percent",{})
                 app=ic.get("host_total",0)+ic.get("remote_total",0)
 
-                print(f"{case.upper()} {mode.upper()} "
+                print(f"{proto.upper()} {mode.upper()} "
                       f"{speed:.1f} {cp:.1f}% {sp:.1f}% "
                       f"{total:.1f}% {app:.1f}% "
                       f"{speed/max(total/100,.001):.1f} "
                       f"{rx.get('lost_percent','N/A')}")
 
             except Exception as ex:
-                failures+=1; failed.add(proto)
+                failures+=1
                 print(proto,mode,"ERROR:",ex)
             finally:
                 stop(p)
 
     except Exception as ex:
-        failures+=1; failed.add(proto)
+        failures+=1
         print(proto,"FAILED:",ex)
 
     finally:
@@ -230,6 +207,6 @@ for proto,soft in (
                     if "ERROR" in line or "FATAL" in line:
                         print(f.name,line)
 
-(d/"key.pem").unlink(missing_ok=True)
+
 print("FAILED TESTS:",failures)
 raise SystemExit(bool(failures))
