@@ -65,7 +65,7 @@ jobs:
             -tags with_quic,with_gvisor,with_mirzaquic_purego,with_purego,tfogo_checklinkname0 \
             -o ../dist/sing-box-j3 ./cmd/sing-box
 
-      - name: Four short benchmarks
+      - name: TCP benchmark and conditional TUN diagnosis
         run: |
           if ! command -v iperf3; then
             sudo apt-get update -qq
@@ -73,6 +73,7 @@ jobs:
           fi
           sudo modprobe tun || true
           test -c /dev/net/tun
+          set -o pipefail
           sudo env \
             MQ_DIRECT_PATH=1 \
             MQ_TX_RING=1 \
