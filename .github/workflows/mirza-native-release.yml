@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: embatov-arch/2s-ui-mirza
-          ref: 2d99ab2e0b3448fbdbf627554022b4e142623865
+          ref: db7d1606ac24251c823af7b01619af11e035fea6
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -219,7 +219,7 @@ jobs:
           grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='764'" dist/apk-badging.txt
           sha256sum dist/SFA-MirzaQUIC-native-V8-arm64-v8a.apk > dist/SHA256SUMS
           printf 'J_BASE=c10caf3d27ca31c9bb9bded23f2da8ef3b7a5b8c\nAPK_SOURCE=%s\n' "$GITHUB_SHA" > dist/build-info.txt
-          printf 'MIRZA_PANEL_CORE=2d99ab2e0b3448fbdbf627554022b4e142623865\nNAIVE_QUIC=MIRZA_NATIVE\nNAIVE_TCP=CRONET\n' >> dist/build-info.txt
+          printf 'MIRZA_PANEL_CORE=db7d1606ac24251c823af7b01619af11e035fea6\nNAIVE_QUIC=MIRZA_NATIVE\nNAIVE_TCP=CRONET\n' >> dist/build-info.txt
           echo APK_VERIFIED=PASS
       - uses: actions/upload-artifact@v4
         with:
