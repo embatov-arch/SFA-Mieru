@@ -1,0 +1,267 @@
+name: Mirza Native Android Release Candidate
+on:
+  push:
+    branches: [mirzaquic-android-native-release]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    env:
+      GOFLAGS: -mod=mod
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: embatov-arch/2s-ui-mirza
+          ref: 31587d9c9dbd9359c37ee839e358532713843075
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - uses: actions/checkout@v7
+        with:
+          repository: embatov-arch/SFA-Mieru
+          ref: 4e9391dc7ab5ddd6ab5a62898d5baf42b3b9b112
+          path: .mirza-j3
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: SagerNet/sing-box
+          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+          path: .mirza-j3/sing-box
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: SagerNet/sing-box-for-android
+          ref: c9ca21f80d058662ad023b7c4d5997cc621d8a5d
+          path: .mirza-j3/sing-box-for-android
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: enfein/mbox
+          ref: 1c5b39718ebcd05e6adb31f95246fbf056be9bd7
+          path: .mirza-j3/mbox
+          persist-credentials: false
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Check existing release signing
+        env:
+          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
+          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          : "${SFA_KEYSTORE:?Missing original signing keystore secret}"
+          : "${SFA_PASSWORD:?Missing original signing password secret}"
+          umask 077
+          k=$(mktemp)
+          trap 'rm -f "$k"' EXIT
+          printf '%s' "$SFA_KEYSTORE" | base64 -d > "$k"
+          keytool -list -keystore "$k" -storepass:env SFA_PASSWORD -alias sfa-quic
+          echo SIGNING_PREFLIGHT=PASS
+      - name: Prepare pinned J3 DNS Fix
+        run: |
+          set -Eeuo pipefail
+          cd .mirza-j3
+          python3 - <<'PY'
+          from pathlib import Path
+          s=Path('ci/tuic-mirza-build.sh').read_text()
+          marker='(cd sing-box; CGO_ENABLED=0 go test -mod=mod mirzaquic/purego/stream -count=1)'
+          assert s.count(marker)==1
+          Path('ci/.android-apply-j.sh').write_text(s[:s.index(marker)])
+          PY
+          bash ci/.android-apply-j.sh
+          rm ci/.android-apply-j.sh
+          python3 ci/prepare-android-j.py
+          python3 ci/prepare-idle-software.py
+          python3 ci/prepare-demand-tun.py
+          cp ci/mirza_doh_isolation_test.go sing-box/dns/transport/
+          gofmt -w sing-box/dns/transport/mirza_doh_isolation_test.go
+          git -C sing-box diff --exit-code HEAD -- protocol/naive
+          test -z "$(git -C sing-box status --porcelain --untracked-files=all -- protocol/naive)"
+      - name: Prepare the verified J3 TUIC reference
+        id: prepare_reference
+        run: |
+          set -Eeuo pipefail
+          python3 ci/integrate-j3.py .mirza-j3
+          gofmt -w core/protocol/tuic/users.go
+          python3 ci/repair-j3-test-policies.py .mirza-j3 j3-test-policy-diff.log
+          python3 ci/architecture_guard.py snapshot .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
+      # Reference results: GitHub Actions run 49548127990
+      - name: Connect other protocols without rewriting TUIC
+        if: ${{ !cancelled() && steps.prepare_reference.outcome == 'success' }}
+        id: prepare_native
+        run: |
+          set -Eeuo pipefail
+          python3 ci/integrate-hysteria.py .mirza-j3
+          python3 ci/integrate-hysteria2.py .mirza-j3
+          python3 ci/integrate-http3-native.py .mirza-j3
+          python3 ci/integrate-dns-native.py .mirza-j3
+          python3 ci/integrate-unified.py .mirza-j3
+          python3 ci/integrate-v2ray-native.py .mirza-j3
+          python3 ci/repair-native-udp.py .mirza-j3
+          python3 ci/integrate-masque-native.py .mirza-j3
+          python3 ci/integrate-networkquality-native.py .mirza-j3
+          python3 ci/integrate-cloudflared-wire.py .mirza-j3
+          python3 ci/integrate-cloudflared-native.py .mirza-j3
+          python3 ci/integrate-realm.py .mirza-j3
+          python3 ci/integrate-gecko.py .mirza-j3
+          python3 ci/integrate-sing-quic-common.py .mirza-j3
+          python3 ci/integrate-hy2-http-handler.py .mirza-j3
+          python3 ci/integrate-port-path.py .mirza-j3
+          python3 ci/integrate-auto-port-hop.py .mirza-j3
+          python3 ci/integrate-local-hop.py .mirza-j3
+          python3 ci/integrate-chrome-tls.py .mirza-j3
+          python3 ci/integrate-chrome-profile.py .mirza-j3
+          python3 ci/integrate-chrome-initial.py .mirza-j3
+          python3 ci/integrate-hy2-chrome.py .mirza-j3
+          python3 ci/integrate-native-defaults.py .mirza-j3
+          python3 ci/retire-legacy-protocols.py .mirza-j3
+          python3 ci/extract-hysteria-common.py .mirza-j3
+          gofmt -w core/register.go core/register_test.go core/inbound_users.go core/inbound_defaults_test.go core/quic_obfs_test.go core/proxyprotocol_test.go
+          cp ci/hysteria2-native-options-test.go.src .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
+          gofmt -w .mirza-j3/sing-box/protocol/hysteria2/mirza_native_options_test.go
+          gofmt -w core/quic_close_test.go core/protocol/{tuic,hysteria2}/users.go
+          python3 ci/architecture_guard.py check .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
+
+      - name: Remove all legacy QUIC implementations
+        run: |
+          set -Eeuo pipefail
+
+          python3 ci/native-only.py .mirza-j3
+          python3 ci/detach-cloudflared-quic.py .mirza-j3
+          python3 ci/remove-legacy-quic.py .mirza-j3
+          python3 ci/repair-clean-panel.py .mirza-j3
+          python3 ci/hy2-controller.py .mirza-j3
+          python3 ci/audit-core-fix.py .mirza-j3
+          python3 ci/shared-hy2-tx.py .mirza-j3
+          python3 ci/udp-ready-experiment.py .mirza-j3
+          python3 ci/gso-safe.py .mirza-j3
+
+          test ! -d .mirza-j3/trace-deps/quic-go
+          test ! -d .mirza-j3/trace-deps/sing-quic
+
+      - uses: android-actions/setup-android@v4
+      - name: Official SDK / NDK
+        run: |
+          sdkmanager 'platforms;android-37.1' 'ndk;28.0.13004108'
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
+      - name: Set RC version and verify Android dependency graph
+        working-directory: .mirza-j3
+        run: |
+          set -Eeuo pipefail
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          p=Path('sing-box-for-android/version.properties')
+          s=p.read_text()
+          assert s.count('VERSION_CODE=759\n')==1
+          assert s.count('VERSION_NAME=1.15.0-alpha.17-mirzaquic-j3-dns-fix')==1
+          p.write_text(s.replace('VERSION_CODE=759\n','VERSION_CODE=760\n').replace('VERSION_NAME=1.15.0-alpha.17-mirzaquic-j3-dns-fix','VERSION_NAME=1.15.0-alpha.17-mirzaquic-native-rc1'))
+          PYTHON
+          mkdir -p dist
+          cd sing-box
+          # Derive the exact main Android variant tags from the prepared builder.
+          tags=$(python3 - <<'PYTHON'
+          import re
+          from pathlib import Path
+          s=Path('cmd/internal/build_libbox/main.go').read_text()
+          tags=[]
+          for line in s.splitlines():
+              if re.match(r'^\s*sharedTags = append\(sharedTags,',line):
+                  tags.extend(re.findall(r'"([^"\n]+)"',line))
+          assert 'with_mirzaquic_purego' in tags and 'with_naive_outbound' in tags
+          print(','.join(dict.fromkeys(tags)))
+          PYTHON
+          )
+          printf '%s\n' "$tags" | tee ../dist/android-tags.txt
+          export GOOS=android GOARCH=arm64 CGO_ENABLED=1
+          export CC="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang"
+          go list -mod=mod -tags "$tags" -deps ./experimental/libbox > ../dist/android-deps.txt
+          if grep -E '^github\.com/(sagernet/(quic-go|sing-quic)|quic-go/quic-go)(/|$)' ../dist/android-deps.txt; then
+            echo ANDROID_LEGACY_QUIC_FOUND; exit 1
+          fi
+          grep -Fx mirzaquic/purego/transport ../dist/android-deps.txt
+          grep -Fx github.com/sagernet/cronet-go/lib/android_arm64 ../dist/android-deps.txt
+          go list -mod=mod -tags "$tags" -f '{{join .CgoFiles " "}}' github.com/sagernet/cronet-go/lib/android_arm64 | grep -w libcronet_cgo.go
+          echo ANDROID_LEGACY_GO_QUIC_PACKAGES=0
+          echo ANDROID_NAIVE_CRONET_RETAINED=YES
+      - name: Official gomobile tools
+        working-directory: .mirza-j3/sing-box
+        run: |
+          make lib_install
+          export PATH="$(go env GOPATH)/bin:$PATH"
+          gomobile init
+          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+      - name: Build ARM64 libbox with J and original Cronet
+        working-directory: .mirza-j3
+        run: |
+          set -Eeuo pipefail
+          mkdir -p sing-box-for-android/app/libs
+          cd sing-box
+          CGO_ENABLED=0 GOFLAGS=-mod=mod go run ./cmd/internal/build_libbox -target android -platform android/arm64
+      - name: Verify ARM64 AAR
+        working-directory: .mirza-j3
+        run: |
+          set -Eeuo pipefail
+          a=sing-box-for-android/app/libs/libbox.aar
+          test -s "$a"
+          unzip -tq "$a"
+          unzip -Z1 "$a" | grep -Fx classes.jar
+          unzip -Z1 "$a" | grep -Fx 'jni/arm64-v8a/libbox.so'
+          so=$(mktemp)
+          trap 'rm -f "$so"' EXIT
+          unzip -p "$a" jni/arm64-v8a/libbox.so > "$so"
+          elf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
+          "$elf" -h "$so" | grep -E 'Machine:[[:space:]]+AArch64'
+          "$elf" -d "$so" | tee /tmp/sfa-j-libbox-dynamic.txt
+          if grep -Eq 'NEEDED.*\[(libcronet|libngtcp2|libssl|libcrypto)[^]]*\]' /tmp/sfa-j-libbox-dynamic.txt; then
+            echo 'Unexpected external Cronet or crypto shared library' >&2; exit 1
+          fi
+      - name: Build signed original-ID ARM64 APK
+        working-directory: .mirza-j3/sing-box-for-android
+        env:
+          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
+          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+          trap 'rm -f app/release.keystore local.properties' EXIT
+          printf '%s' "$SFA_KEYSTORE" | base64 -d > app/release.keystore
+          printf 'KEYSTORE_PASS=%s\nALIAS_NAME=sfa-quic\nALIAS_PASS=%s\n' "$SFA_PASSWORD" "$SFA_PASSWORD" > local.properties
+          chmod +x gradlew
+          ./gradlew :app:assembleOtherRelease --no-daemon
+      - name: Verify APK, signing, application ID and version
+        working-directory: .mirza-j3
+        run: |
+          set -Eeuo pipefail
+          python3 ci/apk-verify.py
+          mv dist/SFA-MirzaQUIC-1.15.0-alpha.17-arm64-v8a.apk dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk
+          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
+          aapt=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
+          test -n "$signer" && test -n "$aapt"
+          "$signer" verify --verbose --print-certs dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk | tee dist/signing.txt
+          "$aapt" dump badging dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk > dist/apk-badging.txt
+          grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='760'" dist/apk-badging.txt
+          sha256sum dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk > dist/SHA256SUMS
+          printf 'J_BASE=c10caf3d27ca31c9bb9bded23f2da8ef3b7a5b8c\nAPK_SOURCE=%s\n' "$GITHUB_SHA" > dist/build-info.txt
+          printf 'MIRZA_PANEL_CORE=31587d9c9dbd9359c37ee839e358532713843075\nNAIVE_QUIC=CRONET\n' >> dist/build-info.txt
+          echo APK_VERIFIED=PASS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SFA-MirzaQUIC-native-RC1-arm64-release
+          path: |
+            .mirza-j3/dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk
+            .mirza-j3/dist/SHA256SUMS
+            .mirza-j3/dist/build-info.txt
+            .mirza-j3/dist/signing.txt
+            .mirza-j3/dist/apk-badging.txt
+            .mirza-j3/dist/android-tags.txt
+            .mirza-j3/dist/android-deps.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
