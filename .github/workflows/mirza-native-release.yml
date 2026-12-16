@@ -1,7 +1,7 @@
 name: Mirza Native Android Release Candidate
 on:
   push:
-    branches: [mirzaquic-android-native-release]
+    branches: [mirzaquic-android-native-v5-20261216]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: embatov-arch/2s-ui-mirza
-          ref: 31587d9c9dbd9359c37ee839e358532713843075
+          ref: df0ef6c110f382ac1e5e2af1c30500b25c6a8f9b
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -142,6 +142,15 @@ jobs:
           python3 ci/shared-hy2-tx.py .mirza-j3
           python3 ci/udp-ready-experiment.py .mirza-j3
           python3 ci/gso-safe.py .mirza-j3
+          python3 ci/audit-hy2-udp-limit.py .mirza-j3
+          python3 ci/audit-tuic-options.py .mirza-j3
+          python3 ci/naive-native-v5.py .mirza-j3
+
+          # Compile and exercise the shared engine on the Linux host before NDK.
+          (cd .mirza-j3/sing-box; CGO_ENABLED=0 go test -mod=mod -tags with_quic,with_mirzaquic_purego,with_gvisor,with_purego,tfogo_checklinkname0 -count=1 -timeout=3m ./protocol/tuic -run '^TestMirzaTUICQUICOptions$')
+          test -f .mirza-j3/sing-box/protocol/naive/mirza_naive_outbound_linux.go
+          grep -F 'MIRZA_NAIVE_QUIC_OUTBOUND=OK' .mirza-j3/sing-box/protocol/naive/outbound.go
+          echo ANDROID_SHARED_V5_OVERLAYS=APPLIED
 
           test ! -d .mirza-j3/trace-deps/quic-go
           test ! -d .mirza-j3/trace-deps/sing-quic
@@ -161,7 +170,7 @@ jobs:
           s=p.read_text()
           assert s.count('VERSION_CODE=759\n')==1
           assert s.count('VERSION_NAME=1.15.0-alpha.17-mirzaquic-j3-dns-fix')==1
-          p.write_text(s.replace('VERSION_CODE=759\n','VERSION_CODE=760\n').replace('VERSION_NAME=1.15.0-alpha.17-mirzaquic-j3-dns-fix','VERSION_NAME=1.15.0-alpha.17-mirzaquic-native-rc1'))
+          p.write_text(s.replace('VERSION_CODE=759\n','VERSION_CODE=761\n').replace('VERSION_NAME=1.15.0-alpha.17-mirzaquic-j3-dns-fix','VERSION_NAME=1.15.0-alpha.17-mirzaquic-native-v5'))
           PYTHON
           mkdir -p dist
           cd sing-box
@@ -189,7 +198,7 @@ jobs:
           grep -Fx github.com/sagernet/cronet-go/lib/android_arm64 ../dist/android-deps.txt
           go list -mod=mod -tags "$tags" -f '{{join .CgoFiles " "}}' github.com/sagernet/cronet-go/lib/android_arm64 | grep -w libcronet_cgo.go
           echo ANDROID_LEGACY_GO_QUIC_PACKAGES=0
-          echo ANDROID_NAIVE_CRONET_RETAINED=YES
+          echo ANDROID_CRONET_RETAINED_FOR_NAIVE_TCP=YES
       - name: Official gomobile tools
         working-directory: .mirza-j3/sing-box
         run: |
@@ -240,22 +249,22 @@ jobs:
         run: |
           set -Eeuo pipefail
           python3 ci/apk-verify.py
-          mv dist/SFA-MirzaQUIC-1.15.0-alpha.17-arm64-v8a.apk dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk
+          mv dist/SFA-MirzaQUIC-1.15.0-alpha.17-arm64-v8a.apk dist/SFA-MirzaQUIC-native-V5-arm64-v8a.apk
           signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
           aapt=$(find "$ANDROID_HOME/build-tools" -name aapt -type f | sort -V | tail -n 1)
           test -n "$signer" && test -n "$aapt"
-          "$signer" verify --verbose --print-certs dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk | tee dist/signing.txt
-          "$aapt" dump badging dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk > dist/apk-badging.txt
-          grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='760'" dist/apk-badging.txt
-          sha256sum dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk > dist/SHA256SUMS
+          "$signer" verify --verbose --print-certs dist/SFA-MirzaQUIC-native-V5-arm64-v8a.apk | tee dist/signing.txt
+          "$aapt" dump badging dist/SFA-MirzaQUIC-native-V5-arm64-v8a.apk > dist/apk-badging.txt
+          grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='761'" dist/apk-badging.txt
+          sha256sum dist/SFA-MirzaQUIC-native-V5-arm64-v8a.apk > dist/SHA256SUMS
           printf 'J_BASE=c10caf3d27ca31c9bb9bded23f2da8ef3b7a5b8c\nAPK_SOURCE=%s\n' "$GITHUB_SHA" > dist/build-info.txt
-          printf 'MIRZA_PANEL_CORE=31587d9c9dbd9359c37ee839e358532713843075\nNAIVE_QUIC=CRONET\n' >> dist/build-info.txt
+          printf 'MIRZA_PANEL_CORE=df0ef6c110f382ac1e5e2af1c30500b25c6a8f9b\nNAIVE_QUIC=MIRZA_NATIVE\nNAIVE_TCP=CRONET\n' >> dist/build-info.txt
           echo APK_VERIFIED=PASS
       - uses: actions/upload-artifact@v4
         with:
-          name: SFA-MirzaQUIC-native-RC1-arm64-release
+          name: SFA-MirzaQUIC-native-V5-arm64-release
           path: |
-            .mirza-j3/dist/SFA-MirzaQUIC-native-RC1-arm64-v8a.apk
+            .mirza-j3/dist/SFA-MirzaQUIC-native-V5-arm64-v8a.apk
             .mirza-j3/dist/SHA256SUMS
             .mirza-j3/dist/build-info.txt
             .mirza-j3/dist/signing.txt
