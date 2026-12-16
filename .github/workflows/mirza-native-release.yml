@@ -15,7 +15,7 @@ jobs:
       - uses: actions/checkout@v7
         with:
           repository: embatov-arch/2s-ui-mirza
-          ref: db7d1606ac24251c823af7b01619af11e035fea6
+          ref: a5518b32c5dddd6690527fd329cf08c6c98c33d2
           persist-credentials: false
       - uses: actions/setup-go@v7
         with:
@@ -64,48 +64,11 @@ jobs:
           printf '%s' "$SFA_KEYSTORE" | base64 -d > "$k"
           keytool -list -keystore "$k" -storepass:env SFA_PASSWORD -alias sfa-quic
           echo SIGNING_PREFLIGHT=PASS
-      - name: Prepare pinned J3 DNS Fix
+      - name: Prepare and verify the shared Mirza core
         run: |
           set -Eeuo pipefail
-          cd .mirza-j3
-          python3 - <<'PY'
-          from pathlib import Path
-          s=Path('ci/tuic-mirza-build.sh').read_text()
-          marker='(cd sing-box; CGO_ENABLED=0 go test -mod=mod mirzaquic/purego/stream -count=1)'
-          assert s.count(marker)==1
-          Path('ci/.android-apply-j.sh').write_text(s[:s.index(marker)])
-          PY
-          bash ci/.android-apply-j.sh
-          rm ci/.android-apply-j.sh
-          python3 ci/prepare-android-j.py
-          python3 ci/prepare-idle-software.py
-          python3 ci/prepare-demand-tun.py
-          cp ci/mirza_doh_isolation_test.go sing-box/dns/transport/
-          gofmt -w sing-box/dns/transport/mirza_doh_isolation_test.go
-          git -C sing-box diff --exit-code HEAD -- protocol/naive
-          test -z "$(git -C sing-box status --porcelain --untracked-files=all -- protocol/naive)"
-      - name: Prepare the verified J3 TUIC reference
-        id: prepare_reference
-        run: |
-          set -Eeuo pipefail
-          python3 ci/integrate-j3.py .mirza-j3
-          gofmt -w core/protocol/tuic/users.go
-          python3 ci/repair-j3-test-policies.py .mirza-j3 j3-test-policy-diff.log
-          python3 ci/architecture_guard.py snapshot .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
-      # Reference results: GitHub Actions run 49548127990
-      - name: Connect other protocols without rewriting TUIC
-        if: ${{ !cancelled() && steps.prepare_reference.outcome == 'success' }}
-        id: prepare_native
-        run: |
-          set -Eeuo pipefail
-          bash ci/prepare-native-core.sh native
-          python3 ci/architecture_guard.py check .mirza-j3 "$RUNNER_TEMP/j3-architecture-baseline" architecture-diff.log
-
-      - name: Remove all legacy QUIC implementations
-        run: |
-          set -Eeuo pipefail
-
-          bash ci/prepare-native-core.sh final
+          bash ci/prepare-native-core.sh all
+          bash ci/test-native-core.sh
           (cd .mirza-j3/sing-box; CGO_ENABLED=0 go test -mod=mod -tags with_quic,with_mirzaquic_purego,with_gvisor,with_purego,tfogo_checklinkname0 -count=1 -timeout=3m mirzaquic/purego/transport mirzaquic/purego/netbatch -run '^(TestMirzaV6AsyncReceiveEMSGSIZE|TestMirzaV6ScalarSendEMSGSIZE|TestMirzaV6PathSearchAfterError|TestMirzaV6ActivePathRaise|TestMirzaV6PeerCloseReason|TestBatchGSOSafeFallback|TestMirzaV7MalformedReceiveSuffix|TestMirzaV7ReliableTransientSend|TestMirzaV7ReceiveLimitIndependent)$')
 
           # Compile and exercise the shared engine on the Linux host before NDK.
@@ -219,7 +182,7 @@ jobs:
           grep -F "package: name='io.nekohasekai.sfa.quicv2.release' versionCode='764'" dist/apk-badging.txt
           sha256sum dist/SFA-MirzaQUIC-native-V8-arm64-v8a.apk > dist/SHA256SUMS
           printf 'J_BASE=c10caf3d27ca31c9bb9bded23f2da8ef3b7a5b8c\nAPK_SOURCE=%s\n' "$GITHUB_SHA" > dist/build-info.txt
-          printf 'MIRZA_PANEL_CORE=db7d1606ac24251c823af7b01619af11e035fea6\nNAIVE_QUIC=MIRZA_NATIVE\nNAIVE_TCP=CRONET\n' >> dist/build-info.txt
+          printf 'MIRZA_PANEL_CORE=a5518b32c5dddd6690527fd329cf08c6c98c33d2\nNAIVE_QUIC=MIRZA_NATIVE\nNAIVE_TCP=CRONET\n' >> dist/build-info.txt
           echo APK_VERIFIED=PASS
       - uses: actions/upload-artifact@v4
         with:
