@@ -24,7 +24,6 @@ import (
 	"github.com/sagernet/sing-box/protocol/direct"
 	"github.com/sagernet/sing-box/protocol/group"
 	"github.com/sagernet/sing-box/protocol/http"
-	"github.com/sagernet/sing-box/protocol/masque"
 	"github.com/sagernet/sing-box/protocol/mixed"
 	"github.com/sagernet/sing-box/protocol/naive"
 	"github.com/sagernet/sing-box/protocol/shadowsocks"
@@ -34,12 +33,15 @@ import (
 	"github.com/sagernet/sing-box/protocol/ssh"
 	"github.com/sagernet/sing-box/protocol/tor"
 	"github.com/sagernet/sing-box/protocol/trojan"
+	"github.com/sagernet/sing-box/protocol/tuicnative"
 	"github.com/sagernet/sing-box/protocol/vless"
 	"github.com/sagernet/sing-box/protocol/vmess"
 	"github.com/sagernet/sing-box/service/api"
 	originca "github.com/sagernet/sing-box/service/origin_ca"
 	"github.com/sagernet/sing-box/service/resolved"
 	"github.com/sagernet/sing-box/service/ssmapi"
+	"github.com/sagernet/sing-box/transport/doqnative"
+	"github.com/sagernet/sing-box/transport/zeptun"
 	E "github.com/sagernet/sing/common/exceptions"
 )
 
@@ -65,7 +67,7 @@ func InboundRegistry() *inbound.Registry {
 	vless.RegisterInbound(registry)
 	anytls.RegisterInbound(registry)
 
-	registerQUICInbounds(registry)
+	zeptun.RegisterInbound(registry)
 	registerTailcatInbound(registry)
 	registerStubForRemovedInbounds(registry)
 
@@ -95,7 +97,8 @@ func OutboundRegistry() *outbound.Registry {
 	vless.RegisterOutbound(registry)
 	anytls.RegisterOutbound(registry)
 
-	registerQUICOutbounds(registry)
+	tuicnative.RegisterOutbound(registry)
+	tuicnative.RegisterHysteria2Outbound(registry)
 	registerTailcatOutbound(registry)
 	registerStubForRemovedOutbounds(registry)
 
@@ -104,8 +107,6 @@ func OutboundRegistry() *outbound.Registry {
 
 func EndpointRegistry() *endpoint.Registry {
 	registry := endpoint.NewRegistry()
-
-	masque.RegisterEndpoint(registry)
 
 	return registry
 }
@@ -123,7 +124,8 @@ func DNSTransportRegistry() *dns.TransportRegistry {
 	fakeip.RegisterTransport(registry)
 	resolved.RegisterTransport(registry)
 
-	registerQUICTransports(registry)
+	doqnative.Register(registry)
+	doqnative.RegisterHTTP3(registry)
 	registerDHCPTransport(registry)
 
 	return registry
