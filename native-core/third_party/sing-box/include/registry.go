@@ -68,7 +68,7 @@ func InboundRegistry() *inbound.Registry {
 	anytls.RegisterInbound(registry)
 
 	zeptun.RegisterInbound(registry)
-	registerTailcatInbound(registry)
+
 	registerStubForRemovedInbounds(registry)
 
 	return registry
@@ -99,7 +99,7 @@ func OutboundRegistry() *outbound.Registry {
 
 	tuicnative.RegisterOutbound(registry)
 	tuicnative.RegisterHysteria2Outbound(registry)
-	registerTailcatOutbound(registry)
+
 	registerStubForRemovedOutbounds(registry)
 
 	return registry
