@@ -1,0 +1,128 @@
+diff --git a/route/route.go b/route/route.go
+--- a/route/route.go
++++ b/route/route.go
+@@ -66,6 +66,10 @@
+ }
+ 
+ func (r *Router) routeConnection(ctx context.Context, conn net.Conn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {
++	// Native handoff must not silently fall back to a legacy inbound detour.
++	if nativeHandoffFromContext(ctx) != nil && metadata.InboundDetour != "" {
++		return E.New("native transport: inbound detour is not supported")
++	}
+ 	//nolint:staticcheck
+ 	if metadata.InboundDetour != "" {
+ 		if metadata.LastInbound == metadata.InboundDetour {
+@@ -164,6 +168,16 @@
+ 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
+ 	onClose = registerInterrupt(chain, conn, onClose)
+ 	outbound := chain[len(chain)-1]
++	if handoff := nativeHandoffFromContext(ctx); handoff != nil {
++		// All normal policy evaluation, cached sniff data, DNS interception,
++		// group resolution, trackers and interruption registration precede
++		// this boundary. Do not start ConnectionManager's copy loop.
++		if err := handoff.AttachStream(adapter.WithContext(ctx, &metadata), conn, metadata, outbound, onClose); err != nil {
++			N.CloseOnHandshakeFailure(conn, onClose, err)
++			r.logger.ErrorContext(ctx, err)
++		}
++		return nil
++	}
+ 	if outboundHandler, isHandler := outbound.(adapter.ConnectionHandler); isHandler {
+ 		outboundHandler.NewConnection(ctx, conn, metadata, onClose)
+ 	} else {
+@@ -235,6 +249,9 @@
+ }
+ 
+ func (r *Router) routePacketConnection(ctx context.Context, conn N.PacketConn, metadata adapter.InboundContext, onClose N.CloseHandlerFunc) error {
++	if nativeHandoffFromContext(ctx) != nil && metadata.InboundDetour != "" {
++		return E.New("native transport: inbound detour is not supported")
++	}
+ 	//nolint:staticcheck
+ 	if metadata.InboundDetour != "" {
+ 		if metadata.LastInbound == metadata.InboundDetour {
+@@ -325,6 +342,13 @@
+ 	ctx = interrupt.ContextWithIsExternalConnection(ctx, true)
+ 	onClose = registerInterrupt(chain, conn, onClose)
+ 	outbound := chain[len(chain)-1]
++	if handoff := nativeHandoffFromContext(ctx); handoff != nil {
++		if err := handoff.AttachPacket(adapter.WithContext(ctx, &metadata), conn, metadata, outbound, onClose); err != nil {
++			N.CloseOnHandshakeFailure(conn, onClose, err)
++			r.logger.ErrorContext(ctx, err)
++		}
++		return nil
++	}
+ 	if outboundHandler, isHandler := outbound.(adapter.PacketConnectionHandler); isHandler {
+ 		outboundHandler.NewPacketConnection(ctx, conn, metadata, onClose)
+ 	} else {
+diff --git a/route/native_handoff.go b/route/native_handoff.go
+new file mode 100644
+--- /dev/null
++++ b/route/native_handoff.go
+@@ -0,0 +1,40 @@
++package route
++
++import (
++	"context"
++	"net"
++
++	"github.com/sagernet/sing-box/adapter"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// NativeHandoff is an opt-in data plane boundary after the original Router
++// has selected its concrete outbound. It does not own route rules.
++// The returned ingress is the router's tracked/cached connection, including
++// FakeIP and sniff data. Providers must consume the cached data exactly once
++// and preserve accounting, route overrides and cancellation.
++// A nil error transfers ownership and the responsibility for calling onClose
++// exactly once to the provider. On failure it must return an error without
++// retaining the connection or calling onClose; Router closes the ingress.
++// DNS hijack and reject remain in the original Router, before this boundary.
++type NativeHandoff interface {
++	AttachStream(ctx context.Context, ingress net.Conn, metadata adapter.InboundContext, outbound adapter.Outbound, onClose N.CloseHandlerFunc) error
++	AttachPacket(ctx context.Context, ingress N.PacketConn, metadata adapter.InboundContext, outbound adapter.Outbound, onClose N.CloseHandlerFunc) error
++}
++
++type nativeHandoffKey struct{}
++
++// WithNativeHandoff selects the native data plane for this routed session
++// only. A missing native transport must fail closed in the provider rather
++// than falling back to an ordinary listener or relay.
++func WithNativeHandoff(ctx context.Context, handoff NativeHandoff) context.Context {
++	if handoff == nil {
++		panic("route: nil native handoff")
++	}
++	return context.WithValue(ctx, nativeHandoffKey{}, handoff)
++}
++
++func nativeHandoffFromContext(ctx context.Context) NativeHandoff {
++	handoff, _ := ctx.Value(nativeHandoffKey{}).(NativeHandoff)
++	return handoff
++}
+diff --git a/route/native_handoff_test.go b/route/native_handoff_test.go
+new file mode 100644
+--- /dev/null
++++ b/route/native_handoff_test.go
+@@ -0,0 +1,23 @@
++package route
++
++import (
++	"context"
++	"net"
++	"testing"
++
++	"github.com/sagernet/sing-box/adapter"
++	N "github.com/sagernet/sing/common/network"
++)
++
++type nativeHandoffTest struct{}
++func (*nativeHandoffTest) AttachStream(context.Context, net.Conn, adapter.InboundContext, adapter.Outbound, N.CloseHandlerFunc) error { return nil }
++func (*nativeHandoffTest) AttachPacket(context.Context, N.PacketConn, adapter.InboundContext, adapter.Outbound, N.CloseHandlerFunc) error { return nil }
++
++func TestNativeHandoffContextIsolation(t *testing.T) {
++	root := context.Background()
++	h := new(nativeHandoffTest)
++	ctx := WithNativeHandoff(root, h)
++	if nativeHandoffFromContext(root) != nil || nativeHandoffFromContext(ctx) != h {
++		t.Fatal("native data plane leaked into another session")
++	}
++}

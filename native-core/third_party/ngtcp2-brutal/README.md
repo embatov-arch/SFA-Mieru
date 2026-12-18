@@ -1,0 +1,1 @@
+Adapted from Steer 0418206867c5306d9f06cac9c0081d73abc834f2, build/ngtcp2/patches/0001-brutal-congestion-control.patch and 0002-set-cc-brutal.patch. Source retains MIT copyright. Changes: runtime-only CC switch, overflow-safe arithmetic, immediate rate update, CMake integration.

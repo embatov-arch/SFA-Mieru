@@ -1,0 +1,608 @@
+diff --git a/src/engine.zig b/src/engine.zig
+--- a/src/engine.zig
++++ b/src/engine.zig
+@@ -514,6 +514,7 @@
+                 if (w.passthrough) |*p| p.poll(w);
+             }
+             if (w.udp.pollNative(w)) worked = true;
++            if (has_userspace_tcp and w.tcp.pollNativeStream(w)) worked = true;
+             if (w.pool.remote.load(.unordered) != null) _ = w.pool.drainRemote();
+             return worked;
+         }
+@@ -889,6 +890,8 @@
+     native_udp_ctx: ?*anyopaque = null,
+     native_tcp: ?NativeTcpOpen = null,
+     native_tcp_ctx: ?*anyopaque = null,
++    native_stream: ?handler_mod.native_stream.Ops = null,
++    native_stream_ctx: ?*anyopaque = null,
+     route_state: route.State = .{},
+     netns: route.netns.Handle = .{},
+     workers: ?Workers = null,
+@@ -964,9 +967,19 @@
+ 
+     pub const NativeTcpOpen = *const fn (?*anyopaque, u16, *const verdict.Flow, *c_int) callconv(.c) u32;
+ 
++    pub fn setNativeStream(e: *Engine, ops: handler_mod.native_stream.Ops, ctx: ?*anyopaque) !void {
++        if (e.state.load(.acquire) != .created) return error.AlreadyRunning;
++        if (!ops.valid() or e.native_tcp != null) return error.InvalidArgument;
++        if (e.cfg.handler.kind != .direct or e.cfg.stack.mode != .userspace or e.cfg.route.auto_redirect or e.cfg.dnsActive()) return error.InvalidArgument;
++        e.cfg.io.elastic = .off;
++        e.cfg.stack.icmp = .local;
++        e.native_stream = ops;
++        e.native_stream_ctx = ctx;
++    }
++
+     pub fn setNativeTCP(e: *Engine, cb: NativeTcpOpen, ctx: ?*anyopaque) !void {
+         if (e.state.load(.acquire) != .created) return error.AlreadyRunning;
+-        if (!sys.is_linux or e.cfg.handler.kind != .direct or e.cfg.stack.mode != .userspace or e.cfg.route.auto_redirect or e.cfg.dnsActive()) return error.InvalidArgument;
++        if (e.native_stream != null or !sys.is_linux or e.cfg.handler.kind != .direct or e.cfg.stack.mode != .userspace or e.cfg.route.auto_redirect or e.cfg.dnsActive()) return error.InvalidArgument;
+         e.cfg.io.elastic = .off;
+         e.cfg.stack.icmp = .local;
+         e.native_tcp = cb;
+diff --git a/src/handler/handler.zig b/src/handler/handler.zig
+--- a/src/handler/handler.zig
++++ b/src/handler/handler.zig
+@@ -14,6 +14,7 @@
+ pub const socks5 = @import("socks5.zig");
+ pub const passthrough = @import("passthrough.zig");
+ pub const native_udp = @import("native_udp.zig");
++pub const native_stream = @import("native_stream.zig");
+ 
+ pub const Owner = enum(u8) { tcp, system, udp, redirect };
+ 
+diff --git a/src/stack/tcp.zig b/src/stack/tcp.zig
+--- a/src/stack/tcp.zig
++++ b/src/stack/tcp.zig
+@@ -14,6 +14,7 @@
+ const sys = @import("../io/sys.zig");
+ const ip = @import("ip.zig");
+ const handler_mod = @import("../handler/handler.zig");
++const native_stream = handler_mod.native_stream;
+ const log = @import("../log.zig");
+ const elastic = @import("../elastic.zig");
+ 
+@@ -117,6 +118,9 @@
+             bulk: bool = false,
+             limited: bool = false,
+             write_due: bool = false,
++            native_token: u64 = 0,
++            native_read_due: bool = false,
++            native_busy: bool = false,
+         };
+ 
+         pub const Conn = struct {
+@@ -227,6 +231,7 @@
+         pub const ConnTable = table.FlowTable(Conn);
+ 
+         conns: ConnTable,
++        next_native_token: u64 = 0,
+         allocator: std.mem.Allocator,
+         rx_rings: slab.Slab(RxRing, 32) = .{},
+         ooo_rings: slab.Slab(OooRing, 64) = .{},
+@@ -409,9 +414,15 @@
+                         continue;
+                     }
+                     if (c.releasing) continue;
++                    if (c.up.native_read_due) {
++                        c.up.native_read_due = false;
++                        t.nativeRead(w, c);
++                        if (c.releasing) continue;
++                    }
+                     if (c.up.write_due) {
+                         c.up.write_due = false;
+                         t.kickWrite(w, c);
++                        if (c.releasing) continue;
+                     }
+                     t.output(w, c);
+                 }
+@@ -459,6 +470,36 @@
+             w.pool.put(b);
+         }
+ 
++        inline fn streamOps(w: *W) ?native_stream.Ops {
++            if (comptime @hasField(W, "engine")) return w.engine.native_stream;
++            return null;
++        }
++
++        inline fn streamCtx(w: *W) ?*anyopaque {
++            if (comptime @hasField(W, "engine")) return w.engine.native_stream_ctx;
++            return null;
++        }
++
++        inline fn workerId(w: *W) u16 {
++            if (comptime @hasField(W, "id")) return w.id;
++            return 0;
++        }
++
++        inline fn fdOpen(w: *W) ?*const fn (?*anyopaque, u16, *const @import("../flow/verdict.zig").Flow, *c_int) callconv(.c) u32 {
++            if (comptime @hasField(W, "engine")) return w.engine.native_tcp;
++            return null;
++        }
++
++        inline fn fdCtx(w: *W) ?*anyopaque {
++            if (comptime @hasField(W, "engine")) return w.engine.native_tcp_ctx;
++            return null;
++        }
++
++        inline fn hasNativeUDP(w: *W) bool {
++            if (comptime @hasField(W, "engine")) return w.engine.native_udp != null;
++            return false;
++        }
++
+         fn passiveOpen(t: *Self, w: *W, b: *pool.Buffer, pkt: parse.Packet, key: parse.FlowKey) void {
+             defer w.pool.put(b);
+             const data = b.bytes();
+@@ -466,9 +507,30 @@
+             var upstream_fd: c_int = -1;
+             // Host transfers ownership only for an accepted proxy descriptor.
+             defer if (upstream_fd >= 0) sys.close(@intCast(upstream_fd));
+-            if (w.engine.native_tcp) |open| {
++            var native_token: u64 = 0;
++            // Undo successful open if the local flow cannot be allocated.
++            defer if (native_token != 0) if (streamOps(w)) |ops| ops.close.?(streamCtx(w), workerId(w), native_token);
++            if (streamOps(w)) |ops| {
++                if (t.next_native_token == std.math.maxInt(u64)) {
++                    t.sendRstFor(w, data, pkt);
++                    return;
++                }
++                t.next_native_token += 1;
++                const candidate = t.next_native_token;
+                 const flow = handler_mod.native_udp.flowFromKey(key);
+-                const action = open(w.engine.native_tcp_ctx, w.id, &flow, &upstream_fd);
++                switch (ops.open.?(streamCtx(w), workerId(w), candidate, &flow)) {
++                    0 => native_token = candidate,
++                    1 => bypass = true,
++                    2 => return,
++                    3 => {
++                        t.sendRstFor(w, data, pkt);
++                        return;
++                    },
++                    else => return,
++                }
++            } else if (fdOpen(w)) |open| {
++                const flow = handler_mod.native_udp.flowFromKey(key);
++                const action = open(fdCtx(w), workerId(w), &flow, &upstream_fd);
+                 switch (action) {
+                     0 => if (upstream_fd < 0) {
+                         t.sendRstFor(w, data, pkt);
+@@ -501,7 +563,7 @@
+                 }
+             }
+             // No silent TCP bypass while the UDP-only bridge is enabled.
+-            if (w.engine.native_udp != null and w.engine.native_tcp == null and !bypass) {
++            if (hasNativeUDP(w) and fdOpen(w) == null and streamOps(w) == null and !bypass) {
+                 t.sendRstFor(w, data, pkt);
+                 return;
+             }
+@@ -576,8 +638,15 @@
+             }
+             c.up.dial.tos = pkt.ip.tos;
+             c.up.dial.bypass = bypass;
+-            if (upstream_fd >= 0) {
++            if (native_token != 0) {
++                c.up.native_token = native_token;
++                native_token = 0;
++                // The logical transport may finish its dial asynchronously.
++                // Its read/write callbacks return WOULD_BLOCK until ready.
++                t.onDialDone(w, &c.up.dial, .success);
++            } else if (upstream_fd >= 0) {
+                 const fd: sys.fd_t = @intCast(upstream_fd);
++                if (comptime @hasField(W, "engine")) {
+                 sys.setNonblocking(fd) catch {
+                     t.abort(w, c, true);
+                     return;
+@@ -591,6 +660,7 @@
+                 // Reuse the original TCP state machine, including FIN/RST,
+                 // congestion, writev, backpressure and buffer lifetime.
+                 t.onDialDone(w, &c.up.dial, .success);
++                } else unreachable;
+             } else {
+                 w.handler.dialTcp(w, &c.up.dial, c.target, .tcp);
+             }
+@@ -1488,10 +1558,16 @@
+ 
+         fn startRead(t: *Self, w: *W, c: *Conn) void {
+             const up = &c.up;
+-            if (!up.connected or up.eof or c.releasing or c.migrating or up.rx_c.isActive() or up.fd == sys.invalid_fd) return;
++            if (!up.connected or up.eof or c.releasing or c.migrating or up.rx_c.isActive()) return;
+             if (c.tx_bytes >= c.snd_cap) return;
+             const space = c.snd_cap - c.tx_bytes;
+             if (space < 1024 and c.tx_bytes > 0) return;
++            if (up.native_token != 0) {
++                up.native_read_due = true;
++                t.markDirty(c);
++                return;
++            }
++            if (up.fd == sys.invalid_fd) return;
+             if (!up.bulk and up.rx_buf == null) {
+                 up.rx_c = .{
+                     .op = .{ .poll = .{ .fd = up.fd, .events = .{ .in = true } } },
+@@ -1510,6 +1586,57 @@
+             w.loop.submit(&up.rx_c);
+         }
+ 
++        // Queue one read at a time into the existing TCP send pool.
++        // startRead schedules another dirty iteration after progress, rather
++        // than recursing or busy polling when the transport has no data.
++        fn nativeRead(t: *Self, w: *W, c: *Conn) void {
++            const up = &c.up;
++            if (up.native_token == 0 or up.eof or c.releasing or c.tx_bytes >= c.snd_cap) return;
++            const ops = streamOps(w) orelse return;
++            const b = t.readBuffer(w, c) orelse return;
++            const dst = b.tail()[0..@min(b.tailroom(), c.snd_cap - c.tx_bytes)];
++            if (dst.len == 0) return;
++            const n = ops.read.?(streamCtx(w), workerId(w), up.native_token, dst.ptr, dst.len);
++            if (n == native_stream.would_block) {
++                up.rx_buf = null;
++                w.pool.put(b);
++                return;
++            }
++            up.native_busy = true;
++            if (n < 0 or @as(usize, @intCast(@max(n, 0))) > dst.len) {
++                t.abort(w, c, true);
++            } else {
++                t.upstreamData(w, c, n);
++            }
++            up.native_busy = false;
++        }
++
++        pub fn pollNativeStream(t: *Self, w: *W) bool {
++            if (comptime !@hasField(W, "engine")) return false else {
++                const ops = streamOps(w) orelse return false;
++                var count: usize = 0;
++                while (count < 64) : (count += 1) {
++                    var event: native_stream.Event = undefined;
++                    if (ops.poll.?(streamCtx(w), workerId(w), &event) != 1) break;
++                    const key = native_stream.keyFromFlow(event.flow) orelse continue;
++                    const i = t.conns.find(&key) orelse continue;
++                    const c = t.conns.value(i);
++                    if (c.releasing or event.token == 0 or c.up.native_token != event.token) continue;
++                    if (event.flags & native_stream.failed != 0) {
++                        t.abort(w, c, true);
++                        continue;
++                    }
++                    if (event.flags & native_stream.readable != 0) t.startRead(w, c);
++                    if (event.flags & native_stream.writable != 0) {
++                        c.up.write_due = true;
++                        t.markDirty(c);
++                    }
++                }
++                if (count == 64) w.loop.wakeup();
++                return count != 0;
++            }
++        }
++
+         fn readBuffer(t: *Self, w: *W, c: *Conn) ?*pool.Buffer {
+             const up = &c.up;
+             if (up.rx_buf) |b| return b;
+@@ -1664,7 +1791,12 @@
+                 if (up.dial.streaming and !c.releasing) t.streamEarly(&up.dial);
+                 return;
+             }
+-            if (c.releasing or c.migrating or up.tx_c.isActive() or up.fd == sys.invalid_fd) return;
++            if (c.releasing or c.migrating or up.tx_c.isActive()) return;
++            if (up.native_token != 0) {
++                t.nativeWrite(w, c);
++                return;
++            }
++            if (up.fd == sys.invalid_fd) return;
+             if (c.rx_count == 0) {
+                 if (c.client_fin and !up.shut_wr) {
+                     up.shut_wr = true;
+@@ -1693,6 +1825,49 @@
+             w.loop.submit(&up.tx_c);
+         }
+ 
++        fn nativeWrite(t: *Self, w: *W, c: *Conn) void {
++            const up = &c.up;
++            const ops = streamOps(w) orelse return;
++            up.native_busy = true;
++            defer up.native_busy = false;
++            if (c.rx_count == 0) {
++                if (c.client_fin and !up.shut_wr) {
++                    const rc = ops.shutdown.?(streamCtx(w), workerId(w), up.native_token);
++                    if (rc == 1) up.shut_wr = true else if (rc < 0) t.abort(w, c, true);
++                }
++                return;
++            }
++            const ring = c.rx.?;
++            var n: usize = 0;
++            var total: usize = 0;
++            while (n < upstream_iov and n < c.rx_count) : (n += 1) {
++                const part = ring.entries[(c.rx_head + n) % rx_ring_capacity];
++                ring.tx_iov[n] = .{ .base = part.buf.ptr + part.off, .len = part.len };
++                total += part.len;
++            }
++            const result = ops.write.?(streamCtx(w), workerId(w), up.native_token, &ring.tx_iov, n);
++            if (result == native_stream.would_block or result == 0) return;
++            if (result < 0 or @as(usize, @intCast(@max(result, 0))) > total) {
++                t.abort(w, c, true);
++                return;
++            }
++            const accepted: u32 = @intCast(result);
++            const limited = t.rcvSpace(c) < @max(c.rcv_cap / 4, c.mss);
++            w.counters.add(.upstream_tx_bytes, accepted);
++            t.consumeRx(w, c, accepted);
++            if (accepted < total) {
++                t.setRcvCap(w, c, c.rcv_cap / 2);
++            } else if (limited and c.rx_count == 0 and c.rcv_cap < t.rx_window) {
++                t.setRcvCap(w, c, @min(c.rcv_cap * 2, t.rx_window));
++            }
++            // Only reschedule after progress. A blocked stream is woken by
++            // the host's writable event, not by repeated busy polling.
++            if (c.rx_count > 0 or (c.client_fin and !up.shut_wr)) {
++                up.write_due = true;
++                t.markDirty(c);
++            }
++        }
++
+         fn onUpstreamSend(ud: ?*anyopaque, loop: *Loop, comp: *Loop.Completion, result: i32) io.Disposition {
+             _ = comp;
+             const up: *Upstream = @ptrCast(@alignCast(ud.?));
+@@ -1831,12 +2006,17 @@
+ 
+         fn tryFree(t: *Self, w: *W, c: *Conn) void {
+             if (!c.releasing) return;
+-            if (c.dirty) {
++            if (c.dirty or c.up.native_busy) {
+                 c.free_pending = true;
++                t.markDirty(c);
+                 return;
+             }
+             const up = &c.up;
+             if (up.dial.busy() or up.dial.completionActive() or up.rx_c.isActive() or up.tx_c.isActive()) return;
++            if (up.native_token != 0) {
++                if (streamOps(w)) |ops| ops.close.?(streamCtx(w), workerId(w), up.native_token);
++                up.native_token = 0;
++            }
+             if (up.fd != sys.invalid_fd) {
+                 w.loop.unregister(up.fd);
+                 sys.close(up.fd);
+diff --git a/src/ffi/ffi.zig b/src/ffi/ffi.zig
+--- a/src/ffi/ffi.zig
++++ b/src/ffi/ffi.zig
+@@ -296,6 +296,23 @@
+     return code(.ok);
+ }
+ 
++export fn zeptun_set_native_stream(tun: ?*anyopaque, ops: ?*const zeptun.handler.native_stream.Ops, ctx: ?*anyopaque) callconv(.c) c_int {
++    const h = handleOf(tun) orelse return code(.invalid_argument);
++    if (h.started.load(.acquire)) return code(.already_running);
++    const v = ops orelse return code(.invalid_argument);
++    if (v.struct_size != @sizeOf(zeptun.handler.native_stream.Ops)) return code(.invalid_argument);
++    h.engine.setNativeStream(v.*, ctx) catch |err| return code(errors.fromError(err));
++    return code(.ok);
++}
++
++export fn zeptun_native_stream_wake(tun: ?*anyopaque, worker: u16) callconv(.c) c_int {
++    const h = handleOf(tun) orelse return code(.invalid_argument);
++    if (!h.started.load(.acquire) or !h.engine.isRunning()) return code(.not_running);
++    if (h.engine.native_stream == null or worker >= h.engine.live.load(.acquire)) return code(.invalid_argument);
++    h.engine.wakeWorker(worker);
++    return code(.ok);
++}
++
+ export fn zeptun_set_native_tcp(tun: ?*anyopaque, cb: ?zeptun.Engine.NativeTcpOpen, ctx: ?*anyopaque) callconv(.c) c_int {
+     const h = handleOf(tun) orelse return code(.invalid_argument);
+     if (h.started.load(.acquire)) return code(.already_running);
+diff --git a/include/zeptun.h b/include/zeptun.h
+--- a/include/zeptun.h
++++ b/include/zeptun.h
+@@ -102,7 +102,7 @@
+  * Close releases the transport session. Stop notification threads before
+  * stopping/destroying the engine. Requires userspace+direct and native
+  * DNS/auto_redirect disabled; sets full-tuple NAT, no elastic, local ICMP.
+- * Without a registered native TCP callback, TCP must be explicitly DIRECT. */
++ * Without a registered native TCP or stream callback, TCP must be explicitly DIRECT. */
+ typedef struct {
+     ZeptunFlow flow;
+     uint64_t token;
+@@ -126,6 +126,34 @@
+  * adapter, not an extra TCP/IP stack. Linux/Android only. */
+ typedef uint32_t (*zeptun_native_tcp_open_cb)(void *, uint16_t, const ZeptunFlow *, int *);
+ int zeptun_set_native_tcp(Zeptun *tun, zeptun_native_tcp_open_cb cb, void *ctx);
++
++/* Logical TCP stream, e.g. an application TCP flow carried in a QUIC
++ * STREAM. No file descriptor or local relay required. Callbacks run on the
++ * owning worker and never block. open returns a FLOW verdict; successful
++ * PROXY tokens are unique per worker. read: bytes, 0=EOF, -1=would block,
++ * other negative=error. writev: accepted bytes (may be partial), -1=would
++ * block, other negative=error; do not retain borrowed memory. shutdown:
++ * 1=FIN queued, 0=would block, negative=error. poll: 1=event, 0=empty.
++ * Wake after queuing readiness, including async open failure and EOF.
++ * close is called exactly once for accepted proxy tokens. Stop wake
++ * producers before stopping/destroying Zeptun. */
++#define ZEPTUN_STREAM_READABLE 1u
++#define ZEPTUN_STREAM_WRITABLE 2u
++#define ZEPTUN_STREAM_FAILED 4u
++#define ZEPTUN_STREAM_WOULD_BLOCK (-1)
++typedef struct { const uint8_t *base; size_t len; } ZeptunNativeIOVec;
++typedef struct { ZeptunFlow flow; uint64_t token; uint32_t flags; } ZeptunNativeStreamEvent;
++typedef struct {
++    uint32_t struct_size;
++    uint32_t (*open)(void *, uint16_t, uint64_t, const ZeptunFlow *);
++    int (*read)(void *, uint16_t, uint64_t, uint8_t *, size_t);
++    int (*write)(void *, uint16_t, uint64_t, const ZeptunNativeIOVec *, size_t);
++    int (*shutdown)(void *, uint16_t, uint64_t);
++    void (*close)(void *, uint16_t, uint64_t);
++    int (*poll)(void *, uint16_t, ZeptunNativeStreamEvent *);
++} ZeptunNativeStreamOps;
++int zeptun_set_native_stream(Zeptun *tun, const ZeptunNativeStreamOps *ops, void *ctx);
++int zeptun_native_stream_wake(Zeptun *tun, uint16_t worker);
+ int zeptun_set_native_udp(Zeptun *tun, const ZeptunNativeUDPOps *ops, void *ctx);
+ int zeptun_native_udp_wake(Zeptun *tun, uint16_t worker);
+ 
+diff --git a/tests/ffi_smoke.c b/tests/ffi_smoke.c
+--- a/tests/ffi_smoke.c
++++ b/tests/ffi_smoke.c
+@@ -252,6 +252,110 @@
+ }
+ #endif
+ 
++static atomic_int stream_opened, stream_closed, stream_synack, stream_payload;
++static uint64_t stream_token;
++static uint32_t stream_seq;
++static uint32_t stream_open(void *ctx, uint16_t worker, uint64_t token, const ZeptunFlow *flow) {
++    (void)ctx;
++    if (worker || !token || flow->protocol != 6 || flow->destination_port != 9) return ZEPTUN_FLOW_REJECT;
++    stream_token = token;
++    atomic_fetch_add(&stream_opened, 1);
++    return ZEPTUN_FLOW_PROXY;
++}
++static int stream_read(void *ctx, uint16_t worker, uint64_t token, uint8_t *data, size_t cap) {
++    (void)ctx; (void)worker; (void)token; (void)data; (void)cap;
++    return ZEPTUN_STREAM_WOULD_BLOCK;
++}
++static int stream_write(void *ctx, uint16_t worker, uint64_t token, const ZeptunNativeIOVec *iov, size_t n) {
++    (void)ctx;
++    if (worker || token != stream_token || n != 1 || iov[0].len != 4 ||
++        memcmp(iov[0].base, "ping", 4)) return -2;
++    atomic_fetch_add(&stream_payload, 1);
++    return 4;
++}
++static int stream_shutdown(void *ctx, uint16_t worker, uint64_t token) {
++    (void)ctx; (void)worker; (void)token; return 1;
++}
++static void stream_close(void *ctx, uint16_t worker, uint64_t token) {
++    (void)ctx;
++    if (!worker && token == stream_token) atomic_fetch_add(&stream_closed, 1);
++}
++static int stream_poll(void *ctx, uint16_t worker, ZeptunNativeStreamEvent *event) {
++    (void)ctx; (void)worker; (void)event; return 0;
++}
++static uint32_t be32(const uint8_t *p) {
++    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
++}
++static void put32(uint8_t *p, uint32_t v) {
++    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
++}
++static void fix_tcp_checksum(uint8_t *p, size_t len) {
++    p[36] = p[37] = 0;
++    uint32_t sum = 6 + (uint32_t)(len - 20);
++    for (size_t i = 12; i < 20; i += 2) sum += ((uint32_t)p[i] << 8) | p[i+1];
++    for (size_t i = 20; i + 1 < len; i += 2) sum += ((uint32_t)p[i] << 8) | p[i+1];
++    if (len & 1) sum += (uint32_t)p[len-1] << 8;
++    while (sum >> 16) sum = (sum & 65535) + (sum >> 16);
++    sum = ~sum & 65535;
++    p[36] = (uint8_t)(sum >> 8); p[37] = (uint8_t)sum;
++}
++static void stream_packets(void *ctx, const ZeptunPacket *pkts, size_t count) {
++    (void)ctx;
++    for (size_t i = 0; i < count; ++i) {
++        const uint8_t *p = pkts[i].data;
++        if (pkts[i].len >= 40 && p[9] == 6 && (p[33] & 0x12) == 0x12) {
++            stream_seq = be32(p+24);
++            atomic_store(&stream_synack, 1);
++        }
++    }
++}
++static int native_stream_smoke(void) {
++    ZeptunConfig cfg;
++    if (zeptun_config_init(&cfg, ZEPTUN_PRESET_DESKTOP)) return 80;
++    cfg.device_kind = ZEPTUN_DEVICE_EXTERNAL;
++    cfg.handler_kind = ZEPTUN_HANDLER_DIRECT;
++    cfg.stack_mode = ZEPTUN_STACK_USERSPACE;
++    cfg.workers = cfg.queues = 1;
++    cfg.configure = cfg.auto_route = 0;
++    cfg.log_level = ZEPTUN_LOG_ERROR;
++    Zeptun *tun = NULL;
++    if (zeptun_create(&cfg, &tun)) return 81;
++    ZeptunNativeStreamOps ops = {.struct_size = sizeof(ops), .open = stream_open, .read = stream_read,
++        .write = stream_write, .shutdown = stream_shutdown, .close = stream_close, .poll = stream_poll};
++    int rc = 0;
++    if (zeptun_set_native_stream(tun, &ops, NULL) ||
++        zeptun_set_read_callback(tun, stream_packets, NULL)) rc = 82;
++    if (!rc && zeptun_start(tun)) rc = 83;
++    if (!rc) {
++        uint8_t syn[sizeof tcp_syn];
++        memcpy(syn, tcp_syn, sizeof syn);
++        fix_ipv4_checksum(syn);
++        fix_tcp_checksum(syn, sizeof syn);
++        ZeptunPacket pkt = {.data = syn, .len = sizeof syn};
++        if (zeptun_write_packets(tun, &pkt, 1) != 1) rc = 84;
++        struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
++        for (int i = 0; i < 300 && !atomic_load(&stream_synack); i++) nanosleep(&pause, NULL);
++        if (!atomic_load(&stream_synack) || atomic_load(&stream_opened) != 1) rc = 85;
++        if (!rc) {
++            uint8_t data[44];
++            memcpy(data, syn, 40);
++            data[3] = sizeof data; data[33] = 0x18;
++            put32(data + 24, be32(syn + 24) + 1);
++            put32(data + 28, stream_seq + 1);
++            memcpy(data + 40, "ping", 4);
++            fix_ipv4_checksum(data); fix_tcp_checksum(data, sizeof data);
++            pkt = (ZeptunPacket){.data = data, .len = sizeof data};
++            if (zeptun_write_packets(tun, &pkt, 1) != 1) rc = 86;
++            for (int i = 0; i < 300 && !atomic_load(&stream_payload); i++) nanosleep(&pause, NULL);
++            if (atomic_load(&stream_payload) != 1 && !rc) rc = 87;
++        }
++        if (zeptun_stop(tun) && !rc) rc = 88;
++    }
++    zeptun_destroy(tun);
++    if (atomic_load(&stream_closed) != 1 && !rc) rc = 89;
++    return rc;
++}
++
+ int main(void) {
+     if (zeptun_version() != ((ZEPTUN_VERSION_MAJOR << 16) | (ZEPTUN_VERSION_MINOR << 8) | ZEPTUN_VERSION_PATCH)) return 10;
+     if (strcmp(zeptun_strerror(ZEPTUN_ERR_TIMEOUT), "timeout") != 0) return 11;
+@@ -316,6 +420,8 @@
+     int tcp_result = native_tcp_smoke();
+     if (tcp_result) { fprintf(stderr, "native TCP smoke failed: %d\n", tcp_result); return tcp_result; }
+ #endif
++    int stream_result = native_stream_smoke();
++    if (stream_result) { fprintf(stderr, "native stream smoke failed: %d\n", stream_result); return stream_result; }
+     printf("ffi smoke ok: %s\n", zeptun_version_string());
+     return 0;
+ }
+diff --git a/src/handler/native_stream.zig b/src/handler/native_stream.zig
+new file mode 100644
+--- /dev/null
++++ b/src/handler/native_stream.zig
+@@ -0,0 +1,46 @@
++// Native stream transport: no descriptor or second TCP/IP stack required.
++// Every callback is nonblocking and runs on the owning Zeptun worker.
++const verdict = @import("../flow/verdict.zig");
++const parse = @import("../packet/parse.zig");
++const sys = @import("../io/sys.zig");
++
++pub const Event = extern struct {
++    flow: verdict.Flow,
++    token: u64,
++    flags: u32,
++};
++pub const readable: u32 = 1;
++pub const writable: u32 = 2;
++pub const failed: u32 = 4;
++pub const would_block: c_int = -1;
++pub const Open = *const fn (?*anyopaque, u16, u64, *const verdict.Flow) callconv(.c) u32;
++pub const Read = *const fn (?*anyopaque, u16, u64, [*]u8, usize) callconv(.c) c_int;
++pub const Write = *const fn (?*anyopaque, u16, u64, [*]const sys.iovec_const, usize) callconv(.c) c_int;
++pub const Shutdown = *const fn (?*anyopaque, u16, u64) callconv(.c) c_int;
++pub const Close = *const fn (?*anyopaque, u16, u64) callconv(.c) void;
++pub const Poll = *const fn (?*anyopaque, u16, *Event) callconv(.c) c_int;
++
++pub const Ops = extern struct {
++    struct_size: u32,
++    open: ?Open,
++    read: ?Read,
++    write: ?Write,
++    shutdown: ?Shutdown,
++    close: ?Close,
++    poll: ?Poll,
++
++    pub fn valid(o: *const Ops) bool {
++        return o.struct_size == @sizeOf(Ops) and o.open != null and o.read != null and
++            o.write != null and o.shutdown != null and o.close != null and o.poll != null;
++    }
++};
++
++pub fn keyFromFlow(f: verdict.Flow) ?parse.FlowKey {
++    if (f.protocol != parse.proto.tcp or (f.family != 4 and f.family != 6)) return null;
++    var k: parse.FlowKey = .{ .proto = f.protocol, .v6 = @intFromBool(f.family == 6),
++        .src_port = f.source_port, .dst_port = f.destination_port };
++    const n: usize = if (f.family == 4) 4 else 16;
++    @memcpy(k.src[0..n], f.source[0..n]);
++    @memcpy(k.dst[0..n], f.destination[0..n]);
++    return k;
++}

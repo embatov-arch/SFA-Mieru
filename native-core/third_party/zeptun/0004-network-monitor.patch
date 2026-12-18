@@ -1,0 +1,55 @@
+diff --git a/src/route/linux.zig b/src/route/linux.zig
+index 522f8dd..bfc55d4 100644
+--- a/src/route/linux.zig
++++ b/src/route/linux.zig
+@@ -513,10 +513,14 @@ pub fn networkIdentity(tun_index: u32) Identity {
+ }
+ 
+ pub fn openMonitorSocket() Error!i32 {
++    return openMonitorSocketWithGroups(0);
++}
++
++pub fn openMonitorSocketWithGroups(extra_groups: u32) Error!i32 {
+     const rc = linux.socket(linux.AF.NETLINK, linux.SOCK.RAW | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, linux.NETLINK.ROUTE);
+     const r = sys.linuxResult(rc);
+     if (r < 0) return error.NetlinkError;
+-    const groups: u32 = 0x1 | 0x10 | 0x40 | 0x100 | 0x400;
++    const groups: u32 = 0x1 | 0x10 | 0x40 | 0x100 | 0x400 | extra_groups;
+     var sa: linux.sockaddr.nl = .{ .pid = 0, .groups = groups };
+     if (sys.linuxResult(linux.bind(r, @ptrCast(&sa), @sizeOf(linux.sockaddr.nl))) < 0) {
+         sys.close(r);
+diff --git a/src/route/monitor.zig b/src/route/monitor.zig
+index a8de013..05d2957 100644
+--- a/src/route/monitor.zig
++++ b/src/route/monitor.zig
+@@ -138,3 +138,30 @@ pub const Monitor = struct {
+         }
+     }
+ };
++
++pub const NetworkIdentityABI = extern struct {
++    index4: u32,
++    index6: u32,
++    hash: u64,
++};
++
++export fn zeptun_network_identity(
++    tun_index: u32,
++    out: *NetworkIdentityABI,
++) c_int {
++    if (!supported) return -1;
++    const id = identity(tun_index);
++    out.* = .{
++        .index4 = id.index4,
++        .index6 = id.index6,
++        .hash = id.hash,
++    };
++    return 0;
++}
++
++export fn zeptun_network_monitor_fd(extra_groups: u32) c_int {
++    if (sys.is_linux) {
++        return linux_route.openMonitorSocketWithGroups(extra_groups) catch -1;
++    }
++    return -1;
++}

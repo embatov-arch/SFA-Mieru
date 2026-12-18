@@ -1,0 +1,443 @@
+diff --git a/src/engine.zig b/src/engine.zig
+--- a/src/engine.zig
++++ b/src/engine.zig
+@@ -513,6 +513,7 @@
+             if (has_passthrough) {
+                 if (w.passthrough) |*p| p.poll(w);
+             }
++            if (w.udp.pollNative(w)) worked = true;
+             if (w.pool.remote.load(.unordered) != null) _ = w.pool.drainRemote();
+             return worked;
+         }
+@@ -884,6 +885,8 @@
+     passthrough_shared: ?*device.external.Shared = null,
+     protect: handler_mod.direct.Protect = .{},
+     judge: verdict.Judge = .{},
++    native_udp: ?handler_mod.native_udp.Ops = null,
++    native_udp_ctx: ?*anyopaque = null,
+     route_state: route.State = .{},
+     netns: route.netns.Handle = .{},
+     workers: ?Workers = null,
+@@ -957,6 +960,18 @@
+         e.judge = .{ .call = f, .ctx = ctx };
+     }
+ 
++    pub fn setNativeUDP(e: *Engine, ops: handler_mod.native_udp.Ops, ctx: ?*anyopaque) !void {
++        if (e.state.load(.acquire) != .created) return error.AlreadyRunning;
++        if (!ops.valid()) return error.InvalidArgument;
++        if (e.cfg.handler.kind != .direct or e.cfg.stack.mode != .userspace or e.cfg.route.auto_redirect or e.cfg.dnsActive()) return error.InvalidArgument;
++        // A transport decision is tied to a complete flow and stable worker.
++        e.cfg.stack.udp_nat = .address_port;
++        e.cfg.io.elastic = .off;
++        e.cfg.stack.icmp = .local;
++        e.native_udp = ops;
++        e.native_udp_ctx = ctx;
++    }
++
+     pub fn setProtect(e: *Engine, f: ?*const fn (ctx: ?*anyopaque, fd: c_int) callconv(.c) bool, ctx: ?*anyopaque) void {
+         e.protect.android_fn = f;
+         e.protect.android_ctx = ctx;
+diff --git a/src/handler/handler.zig b/src/handler/handler.zig
+--- a/src/handler/handler.zig
++++ b/src/handler/handler.zig
+@@ -13,6 +13,7 @@
+ pub const direct = @import("direct.zig");
+ pub const socks5 = @import("socks5.zig");
+ pub const passthrough = @import("passthrough.zig");
++pub const native_udp = @import("native_udp.zig");
+ 
+ pub const Owner = enum(u8) { tcp, system, udp, redirect };
+ 
+diff --git a/src/stack/udp.zig b/src/stack/udp.zig
+--- a/src/stack/udp.zig
++++ b/src/stack/udp.zig
+@@ -11,6 +11,7 @@
+ const icmp = @import("icmp.zig");
+ const dns = @import("dns.zig");
+ const handler_mod = @import("../handler/handler.zig");
++const native_udp = handler_mod.native_udp;
+ const elastic = @import("../elastic.zig");
+ const config = @import("../config.zig");
+ 
+@@ -45,6 +46,7 @@
+             timer: timeouts.Timer = .{ .kind = @intFromEnum(timeouts.Kind.udp_idle) },
+             ip_id: u16 = 0,
+             handler: HState = .{},
++            native_token: u64 = 0,
+ 
+             fn fromHandler(h: *HState) *Session {
+                 return @alignCast(@fieldParentPtr("handler", h));
+@@ -55,6 +57,7 @@
+         idle_ms: u32,
+         enabled: bool,
+         nat: config.NatMode,
++        next_native_token: u64 = 0,
+         moving: [elastic.move_capacity]Move = undefined,
+         moving_len: u8 = 0,
+         fwd: [elastic.move_capacity]*Session = undefined,
+@@ -134,7 +137,25 @@
+                     }
+                 }
+                 var bypass = false;
+-                if (w.judge().active()) {
++                var native_token: u64 = 0;
++                if (w.engine.native_udp) |ops| {
++                    if (u.next_native_token == std.math.maxInt(u64)) return;
++                    u.next_native_token += 1;
++                    const candidate = u.next_native_token;
++                    const flow = native_udp.flowFromKey(key);
++                    const payload = data[pkt.payload_off..][0..pkt.payload_len];
++                    const segment: u16 = if (vh.gsoKind() == gso.VirtioNetHdr.gso_udp_l4) vh.gso_size else 0;
++                    switch (ops.open.?(w.engine.native_udp_ctx, w.id, candidate, &flow, payload.ptr, payload.len, segment)) {
++                        0 => native_token = candidate,
++                        1 => bypass = true,
++                        2 => return,
++                        3 => {
++                            icmp.sendUnreachable(w, data, pkt, true);
++                            return;
++                        },
++                        else => return,
++                    }
++                } else if (w.judge().active()) {
+                     switch (w.judge().ask(parse.proto.udp, v6, pkt.ip.src(data), uh.src_port, pkt.ip.dst(data), uh.dst_port)) {
+                         .proxy => {},
+                         .direct => bypass = true,
+@@ -145,15 +166,19 @@
+                         },
+                     }
+                 }
+-                const i = u.sessions.insert(key, .{}) catch return;
++                const i = u.sessions.insert(key, .{}) catch {
++                    if (native_token != 0) w.engine.native_udp.?.close.?(w.engine.native_udp_ctx, w.id, native_token);
++                    return;
++                };
+                 const s = u.sessions.value(i);
+                 s.* = .{
+                     .client = .{ .addr = addr.Address.fromSlice(pkt.ip.src(data)), .port = uh.src_port },
+                     .last_active = now,
++                    .native_token = native_token,
+                 };
+                 w.counters.inc(.udp_opened);
+                 w.counters.inc(.udp_active);
+-                if (!w.handler.udpOpen(w, &s.handler, if (v6) .v6 else .v4, pkt.ip.tos, bypass)) {
++                if (native_token == 0 and !w.handler.udpOpen(w, &s.handler, if (v6) .v6 else .v4, pkt.ip.tos, bypass)) {
+                     s.closing = true;
+                     u.release(w, s);
+                     icmp.sendUnreachable(w, data, pkt, true);
+@@ -185,9 +210,59 @@
+                 dst = r;
+             }
+             const seg: u16 = if (vh.gsoKind() == gso.VirtioNetHdr.gso_udp_l4) vh.gso_size else 0;
+-            w.handler.udpSend(w, &s.handler, dst, b, b.off + pkt.payload_off, pkt.payload_len, seg);
++            if (s.native_token != 0) {
++                const payload = data[pkt.payload_off..][0..pkt.payload_len];
++                if (w.engine.native_udp.?.send.?(w.engine.native_udp_ctx, w.id, s.native_token, payload.ptr, payload.len, seg)) {
++                    w.counters.add(.upstream_tx_bytes, payload.len);
++                } else {
++                    w.counters.inc(.udp_dropped);
++                }
++            } else {
++                w.handler.udpSend(w, &s.handler, dst, b, b.off + pkt.payload_off, pkt.payload_len, seg);
++            }
+         }
+ 
++        // Transport receives directly into our pool, preserving segment metadata.
++        pub fn pollNative(u: *Self, w: *W) bool {
++            const ops = w.engine.native_udp orelse return false;
++            var count: usize = 0;
++            while (count < 64) : (count += 1) {
++                const b = w.pool.get() orelse break;
++                const tail = b.tail();
++                var rx: native_udp.Rx = undefined;
++                if (ops.recv.?(w.engine.native_udp_ctx, w.id, tail.ptr, tail.len, &rx) != 1) {
++                    w.pool.put(b);
++                    break;
++                }
++                const key = native_udp.keyFromFlow(rx.flow) orelse {
++                    w.pool.put(b);
++                    continue;
++                };
++                const idx = u.sessions.find(&key) orelse {
++                    w.pool.put(b);
++                    continue;
++                };
++                const s = u.sessions.value(idx);
++                if (rx.token == 0 or s.native_token != rx.token or s.closing or s.moved or
++                    rx.len > tail.len or rx.len > 65507 or rx.segment_size > rx.len)
++                {
++                    w.pool.put(b);
++                    continue;
++                }
++                const n: usize = if (rx.flow.family == 4) 4 else 16;
++                const from: addr.Endpoint = .{
++                    .addr = addr.Address.fromSlice(rx.flow.destination[0..n]),
++                    .port = rx.flow.destination_port,
++                };
++                b.len = @intCast(rx.len);
++                u.sessions.touch(idx);
++                w.counters.add(.upstream_rx_bytes, b.len);
++                u.deliver(w, &s.handler, from, b, rx.segment_size);
++            }
++            if (count == 64) w.loop.wakeup();
++            return count != 0;
++        }
++
+         fn eqlOpt(a: ?addr.Address, b: addr.Address) bool {
+             return if (a) |x| x.eql(b) else false;
+         }
+@@ -285,7 +360,11 @@
+             if (s.closing) return;
+             s.closing = true;
+             w.wheel.cancel(&s.timer);
+-            w.handler.udpClose(w, &s.handler);
++            if (s.native_token != 0) {
++                w.engine.native_udp.?.close.?(w.engine.native_udp_ctx, w.id, s.native_token);
++            } else {
++                w.handler.udpClose(w, &s.handler);
++            }
+             u.release(w, s);
+         }
+ 
+@@ -300,7 +379,7 @@
+         fn release(u: *Self, w: *W, s: *Session) void {
+             if (!s.closing or !s.handler.idle()) return;
+             if (s.timer.active) return;
+-            w.handler.udpFinalize(w, &s.handler);
++            if (s.native_token == 0) w.handler.udpFinalize(w, &s.handler);
+             const idx = u.sessions.indexOfValue(s);
+             if (!u.sessions.entry(idx).live) return;
+             u.sessions.remove(idx);
+@@ -318,7 +397,7 @@
+         }
+ 
+         fn movable(w: *W, s: *const Session) bool {
+-            return !s.closing and !s.moved and w.handler.udpMovable(&s.handler);
++            return s.native_token == 0 and !s.closing and !s.moved and w.handler.udpMovable(&s.handler);
+         }
+ 
+         pub fn migrateOut(u: *Self, w: *W, s: *Session, to: u16) bool {
+diff --git a/src/stack/tcp.zig b/src/stack/tcp.zig
+--- a/src/stack/tcp.zig
++++ b/src/stack/tcp.zig
+@@ -475,6 +475,11 @@
+                     },
+                 }
+             }
++            // No silent TCP bypass while the UDP-only bridge is enabled.
++            if (w.engine.native_udp != null and !bypass) {
++                t.sendRstFor(w, data, pkt);
++                return;
++            }
+             if (t.conns.isFull()) {
+                 if (t.conns.oldest()) |old| {
+                     const oc = t.conns.value(old);
+diff --git a/src/ffi/ffi.zig b/src/ffi/ffi.zig
+--- a/src/ffi/ffi.zig
++++ b/src/ffi/ffi.zig
+@@ -296,6 +296,23 @@
+     return code(.ok);
+ }
+ 
++export fn zeptun_set_native_udp(tun: ?*anyopaque, ops: ?*const zeptun.handler.native_udp.Ops, ctx: ?*anyopaque) callconv(.c) c_int {
++    const h = handleOf(tun) orelse return code(.invalid_argument);
++    if (h.started.load(.acquire)) return code(.already_running);
++    const v = ops orelse return code(.invalid_argument);
++    if (v.struct_size != @sizeOf(zeptun.handler.native_udp.Ops)) return code(.invalid_argument);
++    h.engine.setNativeUDP(v.*, ctx) catch |err| return code(errors.fromError(err));
++    return code(.ok);
++}
++
++export fn zeptun_native_udp_wake(tun: ?*anyopaque, worker: u16) callconv(.c) c_int {
++    const h = handleOf(tun) orelse return code(.invalid_argument);
++    if (!h.started.load(.acquire) or !h.engine.isRunning()) return code(.not_running);
++    if (h.engine.native_udp == null or worker >= h.engine.live.load(.acquire)) return code(.invalid_argument);
++    h.engine.wakeWorker(worker);
++    return code(.ok);
++}
++
+ export fn zeptun_set_protect_callback(tun: ?*anyopaque, cb: ?ProtectFn, ctx: ?*anyopaque) callconv(.c) c_int {
+     const h = handleOf(tun) orelse return code(.invalid_argument);
+     if (h.started.load(.acquire)) return code(.already_running);
+diff --git a/include/zeptun.h b/include/zeptun.h
+--- a/include/zeptun.h
++++ b/include/zeptun.h
+@@ -93,6 +93,34 @@
+ typedef uint32_t (*zeptun_flow_cb)(void *ctx, const ZeptunFlow *flow);
+ typedef void (*zeptun_log_cb)(void *ctx, int level, const char *message, size_t len);
+ 
++/* Opt-in native UDP transport. Callbacks run on the owning worker and must
++ * be nonblocking. Open returns a ZEPTUN_FLOW_* verdict. The first payload
++ * is for classification only; send receives it once after open succeeds.
++ * Tokens are unique per worker. Send borrows the entire payload/GSO group
++ * until return, true = accepted, false = drop. Recv writes into dst, fills
++ * rx with original flow/token, returns 1 or 0 if empty. Never retain dst.
++ * Close releases the transport session. Stop notification threads before
++ * stopping/destroying the engine. Requires userspace+direct and native
++ * DNS/auto_redirect disabled; sets full-tuple NAT, no elastic, local ICMP.
++ * TCP must be explicitly DIRECT until a native TCP bridge is supplied. */
++typedef struct {
++    ZeptunFlow flow;
++    uint64_t token;
++    size_t len;
++    uint16_t segment_size;
++} ZeptunNativeUDPRx;
++
++typedef struct {
++    uint32_t struct_size;
++    uint32_t (*open)(void *, uint16_t, uint64_t, const ZeptunFlow *, const uint8_t *, size_t, uint16_t);
++    bool (*send)(void *, uint16_t, uint64_t, const uint8_t *, size_t, uint16_t);
++    int (*recv)(void *, uint16_t, uint8_t *, size_t, ZeptunNativeUDPRx *);
++    void (*close)(void *, uint16_t, uint64_t);
++} ZeptunNativeUDPOps;
++
++int zeptun_set_native_udp(Zeptun *tun, const ZeptunNativeUDPOps *ops, void *ctx);
++int zeptun_native_udp_wake(Zeptun *tun, uint16_t worker);
++
+ typedef struct ZeptunConfig {
+     uint32_t struct_size;
+     uint32_t preset;
+diff --git a/tests/ffi_smoke.c b/tests/ffi_smoke.c
+--- a/tests/ffi_smoke.c
++++ b/tests/ffi_smoke.c
+@@ -114,6 +114,86 @@
+     return accepted >= 0 ? 0 : 48;
+ }
+ 
++/* Native UDP echo smoke; there is no upstream IP socket for this flow. */
++static ZeptunFlow native_flow;
++static uint64_t native_token;
++static unsigned char native_data[32];
++static size_t native_len;
++static int native_pending;
++static atomic_int native_received;
++static atomic_int native_closed;
++
++static uint32_t native_open(void *ctx, uint16_t worker, uint64_t token,
++    const ZeptunFlow *flow, const uint8_t *first, size_t len, uint16_t seg) {
++    (void)ctx;
++    if (worker != 0 || !token || flow->protocol != 17 || flow->destination_port != 5300 ||
++        len != 4 || seg || memcmp(first, "test", 4)) return ZEPTUN_FLOW_REJECT;
++    native_flow = *flow;
++    native_token = token;
++    return ZEPTUN_FLOW_PROXY;
++}
++static bool native_send(void *ctx, uint16_t worker, uint64_t token,
++    const uint8_t *data, size_t len, uint16_t seg) {
++    (void)ctx;
++    if (worker != 0 || token != native_token || len != 4 || seg || native_pending) return false;
++    memcpy(native_data, data, len);
++    native_len = len;
++    native_pending = 1;
++    return true;
++}
++static int native_recv(void *ctx, uint16_t worker, uint8_t *data, size_t cap, ZeptunNativeUDPRx *rx) {
++    (void)ctx;
++    if (worker != 0 || !native_pending || cap < native_len) return 0;
++    memcpy(data, native_data, native_len);
++    *rx = (ZeptunNativeUDPRx){.flow = native_flow, .token = native_token, .len = native_len, .segment_size = 0};
++    native_pending = 0;
++    return 1;
++}
++static void native_close(void *ctx, uint16_t worker, uint64_t token) {
++    (void)ctx;
++    if (worker == 0 && token == native_token) atomic_fetch_add(&native_closed, 1);
++}
++static void native_packets(void *ctx, const ZeptunPacket *pkts, size_t count) {
++    (void)ctx;
++    for (size_t i = 0; i < count; ++i) {
++        const uint8_t *p = pkts[i].data;
++        if (pkts[i].len == 32 && p[9] == 17 && p[12] == 192 && p[16] == 10 &&
++            p[20] == 0x14 && p[21] == 0xb4 && p[22] == 0x30 && p[23] == 0x39 &&
++            !memcmp(p + 28, "test", 4)) atomic_fetch_add(&native_received, 1);
++    }
++}
++static int native_udp_echo(void) {
++    ZeptunConfig cfg;
++    if (zeptun_config_init(&cfg, ZEPTUN_PRESET_DESKTOP)) return 60;
++    cfg.device_kind = ZEPTUN_DEVICE_EXTERNAL;
++    cfg.handler_kind = ZEPTUN_HANDLER_DIRECT;
++    cfg.stack_mode = ZEPTUN_STACK_USERSPACE;
++    cfg.workers = cfg.queues = 1;
++    cfg.configure = cfg.auto_route = 0;
++    cfg.log_level = ZEPTUN_LOG_ERROR;
++    Zeptun *tun = NULL;
++    if (zeptun_create(&cfg, &tun)) return 61;
++    ZeptunNativeUDPOps ops = {.struct_size = sizeof(ops), .open = native_open,
++        .send = native_send, .recv = native_recv, .close = native_close};
++    int rc = 0;
++    if (zeptun_set_native_udp(tun, &ops, NULL) || zeptun_set_read_callback(tun, native_packets, NULL)) rc = 62;
++    if (!rc && zeptun_start(tun)) rc = 63;
++    if (!rc) {
++        uint8_t pkt[] = {0x45,0,0,32,0,1,0x40,0,64,17,0,0,10,0,0,2,192,0,2,1,
++            0x30,0x39,0x14,0xb4,0,12,0,0,'t','e','s','t'};
++        fix_ipv4_checksum(pkt);
++        ZeptunPacket packet = {.data = pkt, .len = sizeof(pkt)};
++        if (zeptun_write_packets(tun, &packet, 1) != 1) rc = 64;
++        struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
++        for (int i = 0; i < 300 && !atomic_load(&native_received); ++i) nanosleep(&pause, NULL);
++        if (atomic_load(&native_received) != 1 && !rc) rc = 65;
++        if (zeptun_stop(tun) && !rc) rc = 66;
++    }
++    zeptun_destroy(tun);
++    if (atomic_load(&native_closed) != 1 && !rc) rc = 67;
++    return rc;
++}
++
+ int main(void) {
+     if (zeptun_version() != ((ZEPTUN_VERSION_MAJOR << 16) | (ZEPTUN_VERSION_MINOR << 8) | ZEPTUN_VERSION_PATCH)) return 10;
+     if (strcmp(zeptun_strerror(ZEPTUN_ERR_TIMEOUT), "timeout") != 0) return 11;
+@@ -172,6 +252,8 @@
+         fprintf(stderr, "direct verdict did not bypass the proxy: %d\n", bypass);
+         return bypass;
+     }
++    int native_result = native_udp_echo();
++    if (native_result) { fprintf(stderr, "native UDP echo failed: %d\n", native_result); return native_result; }
+     printf("ffi smoke ok: %s\n", zeptun_version_string());
+     return 0;
+ }
+diff --git a/src/handler/native_udp.zig b/src/handler/native_udp.zig
+new file mode 100644
+--- /dev/null
++++ b/src/handler/native_udp.zig
+@@ -0,0 +1,41 @@
++// Experimental Mirza transport ABI. Callbacks run on the owning worker.
++const verdict = @import("../flow/verdict.zig");
++const parse = @import("../packet/parse.zig");
++
++pub const Rx = extern struct {
++    flow: verdict.Flow,
++    token: u64,
++    len: usize,
++    segment_size: u16,
++};
++pub const Open = *const fn (?*anyopaque, u16, u64, *const verdict.Flow, [*]const u8, usize, u16) callconv(.c) u32;
++pub const Send = *const fn (?*anyopaque, u16, u64, [*]const u8, usize, u16) callconv(.c) bool;
++pub const Recv = *const fn (?*anyopaque, u16, [*]u8, usize, *Rx) callconv(.c) c_int;
++pub const Close = *const fn (?*anyopaque, u16, u64) callconv(.c) void;
++
++pub const Ops = extern struct {
++    struct_size: u32,
++    open: ?Open,
++    send: ?Send,
++    recv: ?Recv,
++    close: ?Close,
++
++    pub fn valid(o: *const Ops) bool {
++        return o.struct_size == @sizeOf(Ops) and o.open != null and o.send != null and o.recv != null and o.close != null;
++    }
++};
++
++pub fn flowFromKey(k: parse.FlowKey) verdict.Flow {
++    return .{ .protocol = k.proto, .family = if (k.v6 == 1) 6 else 4,
++        .source = k.src, .destination = k.dst, .source_port = k.src_port, .destination_port = k.dst_port };
++}
++
++pub fn keyFromFlow(f: verdict.Flow) ?parse.FlowKey {
++    if (f.protocol != parse.proto.udp or (f.family != 4 and f.family != 6)) return null;
++    var k: parse.FlowKey = .{ .proto = f.protocol, .v6 = @intFromBool(f.family == 6),
++        .src_port = f.source_port, .dst_port = f.destination_port };
++    const n: usize = if (f.family == 4) 4 else 16;
++    @memcpy(k.src[0..n], f.source[0..n]);
++    @memcpy(k.dst[0..n], f.destination[0..n]);
++    return k;
++}

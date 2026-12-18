@@ -1,0 +1,51 @@
+diff --git a/experimental/libbox/service.go b/experimental/libbox/service.go
+--- a/experimental/libbox/service.go
++++ b/experimental/libbox/service.go
+@@ -85,6 +85,47 @@
+ 	return tun.New(*options)
+ }
+ 
++// OpenNativeTunFD supplies the Android VpnService descriptor without tun.New.
++// The returned duplicate is owned by the native engine's host adapter.
++func (w *platformInterfaceWrapper) OpenNativeTunFD(o option.TunInboundOptions) (int, error) {
++	if runtime.GOOS != "android" {
++		return -1, E.New("native TUN FD: Android only")
++	}
++	if w.networkManager == nil || w.networkManager.InterfaceMonitor() == nil {
++		return -1, E.New("native TUN FD: missing network monitor")
++	}
++	if len(o.IncludeUID)+len(o.ExcludeUID)+len(o.IncludeUIDRange)+len(o.ExcludeUIDRange)+len(o.IncludeAndroidUser) != 0 {
++		return -1, E.New("native TUN FD: unsupported UID options")
++	}
++	prefix4 := func(p netip.Prefix) bool { return p.Addr().Is4() }
++	prefix6 := func(p netip.Prefix) bool { return p.Addr().Is6() }
++	options := &tun.Options{
++		Name: o.InterfaceName, MTU: o.MTU, AutoRoute: o.AutoRoute,
++		StrictRoute: o.StrictRoute, DNSMode: o.DNSMode, DNSAddress: o.DNSAddress,
++		Inet4Address: common.Filter(o.Address, prefix4),
++		Inet6Address: common.Filter(o.Address, prefix6),
++		Inet4RouteAddress: common.Filter(o.RouteAddress, prefix4),
++		Inet6RouteAddress: common.Filter(o.RouteAddress, prefix6),
++		Inet4RouteExcludeAddress: common.Filter(o.RouteExcludeAddress, prefix4),
++		Inet6RouteExcludeAddress: common.Filter(o.RouteExcludeAddress, prefix6),
++		IncludePackage: o.IncludePackage, ExcludePackage: o.ExcludePackage,
++		InterfaceMonitor: w.networkManager.InterfaceMonitor(),
++	}
++	routeRanges, err := options.BuildAutoRouteRanges(true)
++	if err != nil { return -1, err }
++	tunFd, err := w.iif.OpenTun(&tunOptions{options, routeRanges, common.PtrValueOrDefault(o.Platform)})
++	if err != nil { return -1, err }
++	options.Name, err = getTunnelName(tunFd)
++	if err != nil { return -1, E.Cause(err, "query native tun name") }
++	dupFd, err := dup(int(tunFd))
++	if err != nil { return -1, E.Cause(err, "dup native tun descriptor") }
++	options.InterfaceMonitor.RegisterMyInterface(options.Name)
++	w.myTunName = options.Name
++	w.myTunAddress = myTunAddress(options)
++	w.iif.RegisterMyInterface(options.Name)
++	return dupFd, nil
++}
++
+ func (w *platformInterfaceWrapper) ProcessPlatformOptions(options option.TunPlatformOptions) error {
+ 	return nil
+ }

@@ -1,0 +1,225 @@
+diff --git a/src/engine.zig b/src/engine.zig
+--- a/src/engine.zig
++++ b/src/engine.zig
+@@ -887,6 +887,8 @@
+     judge: verdict.Judge = .{},
+     native_udp: ?handler_mod.native_udp.Ops = null,
+     native_udp_ctx: ?*anyopaque = null,
++    native_tcp: ?NativeTcpOpen = null,
++    native_tcp_ctx: ?*anyopaque = null,
+     route_state: route.State = .{},
+     netns: route.netns.Handle = .{},
+     workers: ?Workers = null,
+@@ -960,6 +962,17 @@
+         e.judge = .{ .call = f, .ctx = ctx };
+     }
+ 
++    pub const NativeTcpOpen = *const fn (?*anyopaque, u16, *const verdict.Flow, *c_int) callconv(.c) u32;
++
++    pub fn setNativeTCP(e: *Engine, cb: NativeTcpOpen, ctx: ?*anyopaque) !void {
++        if (e.state.load(.acquire) != .created) return error.AlreadyRunning;
++        if (!sys.is_linux or e.cfg.handler.kind != .direct or e.cfg.stack.mode != .userspace or e.cfg.route.auto_redirect or e.cfg.dnsActive()) return error.InvalidArgument;
++        e.cfg.io.elastic = .off;
++        e.cfg.stack.icmp = .local;
++        e.native_tcp = cb;
++        e.native_tcp_ctx = ctx;
++    }
++
+     pub fn setNativeUDP(e: *Engine, ops: handler_mod.native_udp.Ops, ctx: ?*anyopaque) !void {
+         if (e.state.load(.acquire) != .created) return error.AlreadyRunning;
+         if (!ops.valid()) return error.InvalidArgument;
+diff --git a/src/stack/tcp.zig b/src/stack/tcp.zig
+--- a/src/stack/tcp.zig
++++ b/src/stack/tcp.zig
+@@ -463,7 +463,32 @@
+             defer w.pool.put(b);
+             const data = b.bytes();
+             var bypass = false;
+-            if (w.judge().active()) {
++            var upstream_fd: c_int = -1;
++            // Host transfers ownership only for an accepted proxy descriptor.
++            defer if (upstream_fd >= 0) sys.close(@intCast(upstream_fd));
++            if (w.engine.native_tcp) |open| {
++                const flow = handler_mod.native_udp.flowFromKey(key);
++                const action = open(w.engine.native_tcp_ctx, w.id, &flow, &upstream_fd);
++                switch (action) {
++                    0 => if (upstream_fd < 0) {
++                        t.sendRstFor(w, data, pkt);
++                        return;
++                    },
++                    1 => {
++                        if (upstream_fd >= 0) {
++                            t.sendRstFor(w, data, pkt);
++                            return;
++                        }
++                        bypass = true;
++                    },
++                    2 => return,
++                    3 => {
++                        t.sendRstFor(w, data, pkt);
++                        return;
++                    },
++                    else => return,
++                }
++            } else if (w.judge().active()) {
+                 const tcph0 = pkt.l4.tcp;
+                 switch (w.judge().ask(parse.proto.tcp, pkt.ip.isV6(), pkt.ip.src(data), tcph0.src_port, pkt.ip.dst(data), tcph0.dst_port)) {
+                     .proxy => {},
+@@ -476,7 +501,7 @@
+                 }
+             }
+             // No silent TCP bypass while the UDP-only bridge is enabled.
+-            if (w.engine.native_udp != null and !bypass) {
++            if (w.engine.native_udp != null and w.engine.native_tcp == null and !bypass) {
+                 t.sendRstFor(w, data, pkt);
+                 return;
+             }
+@@ -551,7 +576,24 @@
+             }
+             c.up.dial.tos = pkt.ip.tos;
+             c.up.dial.bypass = bypass;
+-            w.handler.dialTcp(w, &c.up.dial, c.target, .tcp);
++            if (upstream_fd >= 0) {
++                const fd: sys.fd_t = @intCast(upstream_fd);
++                sys.setNonblocking(fd) catch {
++                    t.abort(w, c, true);
++                    return;
++                };
++                w.loop.register(fd) catch {
++                    t.abort(w, c, true);
++                    return;
++                };
++                c.up.dial.fd = fd;
++                upstream_fd = -1;
++                // Reuse the original TCP state machine, including FIN/RST,
++                // congestion, writev, backpressure and buffer lifetime.
++                t.onDialDone(w, &c.up.dial, .success);
++            } else {
++                w.handler.dialTcp(w, &c.up.dial, c.target, .tcp);
++            }
+         }
+ 
+         pub fn onDialDone(t: *Self, w: *W, d: *Dial, result: sys.Errno) void {
+diff --git a/src/ffi/ffi.zig b/src/ffi/ffi.zig
+--- a/src/ffi/ffi.zig
++++ b/src/ffi/ffi.zig
+@@ -296,6 +296,13 @@
+     return code(.ok);
+ }
+ 
++export fn zeptun_set_native_tcp(tun: ?*anyopaque, cb: ?zeptun.Engine.NativeTcpOpen, ctx: ?*anyopaque) callconv(.c) c_int {
++    const h = handleOf(tun) orelse return code(.invalid_argument);
++    if (h.started.load(.acquire)) return code(.already_running);
++    h.engine.setNativeTCP(cb orelse return code(.invalid_argument), ctx) catch |err| return code(errors.fromError(err));
++    return code(.ok);
++}
++
+ export fn zeptun_set_native_udp(tun: ?*anyopaque, ops: ?*const zeptun.handler.native_udp.Ops, ctx: ?*anyopaque) callconv(.c) c_int {
+     const h = handleOf(tun) orelse return code(.invalid_argument);
+     if (h.started.load(.acquire)) return code(.already_running);
+diff --git a/include/zeptun.h b/include/zeptun.h
+--- a/include/zeptun.h
++++ b/include/zeptun.h
+@@ -102,7 +102,7 @@
+  * Close releases the transport session. Stop notification threads before
+  * stopping/destroying the engine. Requires userspace+direct and native
+  * DNS/auto_redirect disabled; sets full-tuple NAT, no elastic, local ICMP.
+- * TCP must be explicitly DIRECT until a native TCP bridge is supplied. */
++ * Without a registered native TCP callback, TCP must be explicitly DIRECT. */
+ typedef struct {
+     ZeptunFlow flow;
+     uint64_t token;
+@@ -118,6 +118,14 @@
+     void (*close)(void *, uint16_t, uint64_t);
+ } ZeptunNativeUDPOps;
+ 
++/* TCP open callback: nonblocking, called once per SYN/session. PROXY
++ * transfers one connected stream descriptor (or a connected stream adapter)
++ * to Zeptun. DIRECT must leave fd=-1; DROP/REJECT must leave fd=-1.
++ * Zeptun owns and closes the descriptor; host must not close it afterwards.
++ * A transport that cannot expose a descriptor needs a separate stream
++ * adapter, not an extra TCP/IP stack. Linux/Android only. */
++typedef uint32_t (*zeptun_native_tcp_open_cb)(void *, uint16_t, const ZeptunFlow *, int *);
++int zeptun_set_native_tcp(Zeptun *tun, zeptun_native_tcp_open_cb cb, void *ctx);
+ int zeptun_set_native_udp(Zeptun *tun, const ZeptunNativeUDPOps *ops, void *ctx);
+ int zeptun_native_udp_wake(Zeptun *tun, uint16_t worker);
+ 
+diff --git a/tests/ffi_smoke.c b/tests/ffi_smoke.c
+--- a/tests/ffi_smoke.c
++++ b/tests/ffi_smoke.c
+@@ -194,6 +194,64 @@
+     return rc;
+ }
+ 
++#ifdef __linux__
++static atomic_int native_synack;
++static atomic_int native_tcp_opened;
++static int native_peer = -1;
++static uint32_t native_tcp_open(void *ctx, uint16_t worker, const ZeptunFlow *flow, int *fd) {
++    (void)ctx;
++    if (worker != 0 || flow->protocol != 6 || flow->destination_port != 9) return ZEPTUN_FLOW_REJECT;
++    int pair[2];
++    if (socketpair(AF_UNIX, SOCK_STREAM, 0, pair) != 0) return ZEPTUN_FLOW_REJECT;
++    native_peer = pair[1];
++    *fd = pair[0];
++    atomic_fetch_add(&native_tcp_opened, 1);
++    return ZEPTUN_FLOW_PROXY;
++}
++static void native_tcp_packets(void *ctx, const ZeptunPacket *pkts, size_t count) {
++    (void)ctx;
++    for (size_t i = 0; i < count; ++i) {
++        const uint8_t *p = pkts[i].data;
++        if (pkts[i].len >= 40 && p[9] == 6 && (p[33] & 0x12) == 0x12)
++            atomic_fetch_add(&native_synack, 1);
++    }
++}
++static int native_tcp_smoke(void) {
++    ZeptunConfig cfg;
++    if (zeptun_config_init(&cfg, ZEPTUN_PRESET_DESKTOP)) return 70;
++    cfg.device_kind = ZEPTUN_DEVICE_EXTERNAL;
++    cfg.handler_kind = ZEPTUN_HANDLER_DIRECT;
++    cfg.stack_mode = ZEPTUN_STACK_USERSPACE;
++    cfg.workers = cfg.queues = 1;
++    cfg.configure = cfg.auto_route = 0;
++    cfg.log_level = ZEPTUN_LOG_ERROR;
++    Zeptun *tun = NULL;
++    if (zeptun_create(&cfg, &tun)) return 71;
++    int rc = 0;
++    if (zeptun_set_native_tcp(tun, native_tcp_open, NULL) ||
++        zeptun_set_read_callback(tun, native_tcp_packets, NULL)) rc = 72;
++    if (!rc && zeptun_start(tun)) rc = 73;
++    if (!rc) {
++        unsigned char syn[sizeof tcp_syn];
++        memcpy(syn, tcp_syn, sizeof syn);
++        fix_ipv4_checksum(syn);
++        ZeptunPacket pkt = {.data = syn, .len = sizeof syn};
++        if (zeptun_write_packets(tun, &pkt, 1) != 1) rc = 74;
++        struct timespec pause = {.tv_sec = 0, .tv_nsec = 10000000};
++        for (int i = 0; i < 300 && !atomic_load(&native_synack); i++) nanosleep(&pause, NULL);
++        if (!atomic_load(&native_synack) || atomic_load(&native_tcp_opened) != 1) rc = 75;
++        if (zeptun_stop(tun) && !rc) rc = 76;
++    }
++    zeptun_destroy(tun);
++    if (native_peer >= 0) {
++        unsigned char ch;
++        if (recv(native_peer, &ch, 1, MSG_DONTWAIT) != 0 && !rc) rc = 77;
++        close(native_peer);
++    } else if (!rc) rc = 78;
++    return rc;
++}
++#endif
++
+ int main(void) {
+     if (zeptun_version() != ((ZEPTUN_VERSION_MAJOR << 16) | (ZEPTUN_VERSION_MINOR << 8) | ZEPTUN_VERSION_PATCH)) return 10;
+     if (strcmp(zeptun_strerror(ZEPTUN_ERR_TIMEOUT), "timeout") != 0) return 11;
+@@ -254,6 +312,10 @@
+     }
+     int native_result = native_udp_echo();
+     if (native_result) { fprintf(stderr, "native UDP echo failed: %d\n", native_result); return native_result; }
++#ifdef __linux__
++    int tcp_result = native_tcp_smoke();
++    if (tcp_result) { fprintf(stderr, "native TCP smoke failed: %d\n", tcp_result); return tcp_result; }
++#endif
+     printf("ffi smoke ok: %s\n", zeptun_version_string());
+     return 0;
+ }
