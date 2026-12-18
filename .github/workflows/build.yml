@@ -71,6 +71,11 @@ jobs:
           echo 'SIGNING_PREFLIGHT=PASS'
       - name: Build pinned native dependencies for Android ARM64
         run: bash ci/native-build.sh android
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.16.0
+      - name: Build native Zeptun for Android ARM64
+        run: bash ci/zeptun-android.sh
       - name: Build Android ARM64 libbox with ngtcp2
         run: |
           set -Eeuo pipefail
