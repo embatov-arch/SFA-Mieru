@@ -17,3 +17,29 @@ s=p.read_text()
 old='VERSION_NAME=1.15.0-alpha.17'
 assert s.count(old)==1
 p.write_text(s.replace(old,old+'-mirzaquic-v1',1))
+
+# Disable retired Bridge and legacy AutoRedirect services.
+p = root/'app/src/main/java/io/nekohasekai/sfa/bg/RootServer.kt'
+s = p.read_text()
+
+start = s.index('            val options = BridgeOptions()')
+end = s.index('        // Binder only marshals', start)
+
+s = s[:start] + '''            throw IllegalStateException("Bridge is disabled")
+        }
+
+''' + s[end:]
+
+start = s.index('            val session = Libbox.newAutoRedirectService(')
+end = s.index('        override fun lookupSFTPServer()', start)
+
+s = s[:start] + '''            throw IllegalStateException("Legacy AutoRedirect is disabled")
+        }
+
+''' + s[end:]
+
+assert 'Libbox.newBridgeService(' not in s
+assert 'Libbox.newAutoRedirectService(' not in s
+
+p.write_text(s)
+print("ANDROID_LEGACY_SERVICES_DISABLED=OK")
