@@ -22,6 +22,11 @@ typedef struct mq_server_slot mq_server_slot;
 mq_server_listener *mq_server_listener_new(int fd,const char *cert,const char *key,size_t max_sessions,size_t session_budget);
 int mq_server_listener_obfs(mq_server_listener *,const char *password,int gecko,unsigned minp,unsigned maxp);
 void mq_server_listener_free(mq_server_listener *);
+int mq_server_listener_set_certificate(
+    mq_server_listener *, uintptr_t);
+int mq_server_install_cert(void *,
+    const uint8_t *, size_t,
+    const uint8_t *, size_t);
 
 void mq_server_listener_set_realm(
     mq_server_listener *, uintptr_t);

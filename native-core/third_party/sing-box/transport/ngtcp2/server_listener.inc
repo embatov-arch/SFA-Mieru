@@ -129,6 +129,14 @@ mq_server_listener *mq_server_listener_new(int fd,const char *cert,const char *k
     return l;
 fail:mq_server_listener_free(l);return NULL;
 }
+int mq_server_listener_set_certificate(
+    mq_server_listener *l, uintptr_t handle) {
+    if (!l || !handle || l->count) return -1;
+    SSL_CTX_set_cert_cb(l->tls->ctx,
+        mq_server_cert_cb, (void *)handle);
+    return 0;
+}
+
 int mq_server_listener_obfs(mq_server_listener *l,const char *password,int gecko,unsigned minp,unsigned maxp){
     if(!l||l->count||l->next_id||l->obfs||!password||!*password||strlen(password)>HY2_OBFS_PASS_MAX)return -1;
     if(gecko){

@@ -80,6 +80,9 @@ cat > "$D/check-callbacks.S" <<'ASM'
 .global mq_go_verify
 mq_go_verify:
     brk #0
+.global mq_go_server_certificate
+mq_go_server_certificate:
+    brk #0
 .global mqGoRealmIntercept
 mqGoRealmIntercept:
     brk #0

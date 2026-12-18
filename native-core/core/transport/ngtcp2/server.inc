@@ -22,14 +22,55 @@ mq_server_tls *mq_server_tls_new(const char *cert,const char *key){
     mq_server_tls *t=calloc(1,sizeof(*t));if(!t)return NULL;
     t->ctx=SSL_CTX_new(TLS_server_method());
     if(!t->ctx||ngtcp2_crypto_boringssl_configure_server_context(t->ctx)!=0||
-       SSL_CTX_use_certificate_chain_file(t->ctx,cert)!=1||
-       SSL_CTX_use_PrivateKey_file(t->ctx,key,SSL_FILETYPE_PEM)!=1||
-       SSL_CTX_check_private_key(t->ctx)!=1){mq_server_tls_free(t);return NULL;}
+       ((*cert || *key) &&
+        (SSL_CTX_use_certificate_chain_file(t->ctx,cert)!=1||
+         SSL_CTX_use_PrivateKey_file(t->ctx,key,SSL_FILETYPE_PEM)!=1||
+         SSL_CTX_check_private_key(t->ctx)!=1))){mq_server_tls_free(t);return NULL;}
     memcpy(t->alpn,"\002h3",3);t->cc=2;
     SSL_CTX_set_alpn_select_cb(t->ctx,mq_server_alpn,t);
     return t;
 }
 void mq_server_tls_free(mq_server_tls *t){if(t){if(t->ctx)SSL_CTX_free(t->ctx);free(t);}}
+extern int mq_go_server_certificate(uintptr_t, void *, char *);
+
+static int mq_server_cert_cb(SSL *ssl, void *arg) {
+    return mq_go_server_certificate(
+        (uintptr_t)arg, ssl,
+        (char *)SSL_get_servername(ssl, TLSEXT_NAMETYPE_host_name));
+}
+
+int mq_server_install_cert(void *ptr,
+    const uint8_t *chain, size_t chain_len,
+    const uint8_t *key, size_t key_len) {
+    SSL *ssl = ptr;
+    BIO *bio = BIO_new_mem_buf(chain, (int)chain_len);
+    BIO *kb = BIO_new_mem_buf(key, (int)key_len);
+    X509 *leaf = NULL, *extra = NULL;
+    EVP_PKEY *pk = NULL;
+    int ok = 0;
+    if (!bio || !kb) goto done;
+    leaf = PEM_read_bio_X509(bio, NULL, NULL, NULL);
+    pk = PEM_read_bio_PrivateKey(kb, NULL, NULL, NULL);
+    if (!leaf || !pk) goto done;
+    if (!SSL_use_certificate(ssl, leaf) ||
+        !SSL_use_PrivateKey(ssl, pk) ||
+        !SSL_check_private_key(ssl)) goto done;
+    if (!SSL_clear_chain_certs(ssl)) goto done;
+    while ((extra = PEM_read_bio_X509(bio, NULL, NULL, NULL))) {
+        int added = SSL_add1_chain_cert(ssl, extra);
+        X509_free(extra);
+        if (!added) goto done;
+    }
+    ERR_clear_error();
+    ok = 1;
+done:
+    X509_free(leaf);
+    EVP_PKEY_free(pk);
+    BIO_free(bio);
+    BIO_free(kb);
+    return ok;
+}
+
 static socklen_t mq_server_sockaddr(struct sockaddr_storage *s,const struct mq_server_addr *a){
     memset(s,0,sizeof(*s));if(!a)return 0;
     if(a->family==4){struct sockaddr_in *v=(void*)s;v->sin_family=AF_INET;v->sin_port=htons(a->port);

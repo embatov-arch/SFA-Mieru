@@ -8,10 +8,12 @@ package hysteria2
 import (
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"github.com/sagernet/sing-box/common/dialer"
+	boxTLS "github.com/sagernet/sing-box/common/tls"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
 	"github.com/sagernet/sing/service"
@@ -84,8 +86,10 @@ func nativeTLSOptions(o *option.InboundTLSOptions) error {
 	if o == nil || !o.Enabled {
 		return C.ErrTLSRequired
 	}
-	if o.CertificatePath == "" || o.KeyPath == "" {
-		return errors.New("native Hysteria2 requires certificate_path and key_path")
+	if o.CertificateProvider == nil && o.ACME == nil &&
+		(o.CertificatePath == "" || o.KeyPath == "") &&
+		(len(o.Certificate) == 0 || len(o.Key) == 0) {
+		return errors.New("native QUIC requires a TLS certificate source")
 	}
 	raw, e := json.Marshal(o)
 	if e != nil {
@@ -97,7 +101,8 @@ func nativeTLSOptions(o *option.InboundTLSOptions) error {
 	}
 	for key, value := range fields {
 		switch key {
-		case "enabled", "server_name", "certificate_path", "key_path", "alpn":
+		case "enabled", "server_name", "certificate_path", "key_path", "alpn",
+			"certificate", "key", "certificate_provider", "acme":
 			continue
 		case "min_version", "max_version":
 			if string(value) == "\"1.3\"" {
@@ -222,6 +227,15 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if stage != adapter.StartStateStart {
 		return nil
 	}
+	tlsConfig, e := boxTLS.NewServer(h.ctx, h.logger, *h.options.TLS)
+	if e != nil {
+		return e
+	}
+	if e = tlsConfig.Start(); e != nil {
+		return e
+	}
+	scope.Add(tlsConfig.Close)
+
 	pc, e := h.listener.ListenUDP()
 	if e != nil {
 		return e
@@ -235,7 +249,31 @@ func (h *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 	if e != nil {
 		return e
 	}
-	n, e := mq.NewServerListener(fd, h.options.TLS.CertificatePath, h.options.TLS.KeyPath, nativeSessionLimit, nativeSessionBudget)
+	n, e := mq.NewServerListener(fd, "", "", nativeSessionLimit, nativeSessionBudget)
+	if e == nil {
+		e = n.SetCertificate(func(name string) (*tls.Certificate, error) {
+			cfg, err := tlsConfig.STDConfig()
+			if err != nil {
+				return nil, err
+			}
+			if name == "" {
+				name = h.options.TLS.ServerName
+			}
+			if cfg.GetCertificate != nil {
+				return cfg.GetCertificate(&tls.ClientHelloInfo{
+					ServerName:        name,
+					SupportedVersions: []uint16{tls.VersionTLS13},
+				})
+			}
+			if len(cfg.Certificates) == 0 {
+				return nil, errors.New("missing TLS certificate")
+			}
+			return &cfg.Certificates[0], nil
+		})
+		if e != nil {
+			n.Close()
+		}
+	}
 	if e != nil {
 		return e
 	}

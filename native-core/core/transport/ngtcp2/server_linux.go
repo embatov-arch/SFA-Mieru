@@ -21,9 +21,10 @@ import (
 // ServerListener owns the supplied duplicated UDP descriptor. All methods,
 // including borrowed sessions, must run on one serialized event-loop owner.
 type ServerListener struct {
-	realmHandle uintptr
-	raw         *C.mq_server_listener
-	file        *os.File
+	realmHandle       uintptr
+	certificateHandle uintptr
+	raw               *C.mq_server_listener
+	file              *os.File
 }
 
 func NewServerListener(file *os.File, cert, key string, maxSessions, sessionBudget int) (*ServerListener, error) {
@@ -68,6 +69,7 @@ func (l *ServerListener) Close() {
 		C.mq_server_listener_free(l.raw)
 		l.raw = nil
 		_ = l.file.Close()
+		l.releaseCertificate()
 	}
 }
 func (l *ServerListener) Step() (int, error) {
