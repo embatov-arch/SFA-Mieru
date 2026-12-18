@@ -10,22 +10,32 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN="${ANDROID_NDK_HOME:?}/toolchains/llvm/prebuilt/linux-x86_64/bin"
 CC="$BIN/aarch64-linux-android24-clang"
 LD="$BIN/ld.lld"; NM="$BIN/llvm-nm"; OBJ="$BIN/llvm-objcopy"; AR="$BIN/llvm-ar"
-ENGINE="$ROOT/modules/mirzaquic/transport/engine.c"
+SRC="$ROOT/sing-box/transport/ngtcp2"
+ENGINE="$SRC/engine.c"
 D="$W/build/mirzaquic-private"
 mkdir -p "$D"
 test -f "$ENGINE"
-"$CC" -O3 -fPIC -ffunction-sections -fdata-sections \
-  -I"$W/install/include" -I"$W/src/boringssl/include" \
-  -c "$ENGINE" -o "$D/engine.o"
-"$NM" --format=posix --extern-only --defined-only "$D/engine.o" \
-  | awk '$1 ~ /^mq_/ {print $1}' | LC_ALL=C sort -u > "$D/exports.txt"
+
+OBJECTS=()
+for src in "$SRC"/*.c; do
+  obj="$D/$(basename "${src%.c}").o"
+  "$CC" -O3 -fPIC -ffunction-sections -fdata-sections \
+    -I"$W/install/include" \
+    -I"$W/src/boringssl/include" \
+    -c "$src" -o "$obj"
+  OBJECTS+=("$obj")
+done
+
+"$NM" --format=posix --extern-only --defined-only "${OBJECTS[@]}" \
+  | awk '$1 ~ /^(mq_|xqc_)/ {print $1}' \
+  | LC_ALL=C sort -u > "$D/exports.txt"
 test -s "$D/exports.txt"
 for api in mq_new mq_free mq_step mq_write_some mq_read mq_send_datagram mq_recv_datagram_out mq_wake_new; do
   grep -Fxq "$api" "$D/exports.txt"
 done
 # Resolve C++ and crypto references before localization; don't pull every
 # unused archive member. NDK libunwind is included when available.
-ARCHIVES=("$NGSSL" "$NG" "$SSL" "$CRYPTO" "$CXXSTATIC" "$CXXABI")
+ARCHIVES=("$W/install/lib/libnghttp3.a" "$NGSSL" "$NG" "$SSL" "$CRYPTO" "$CXXSTATIC" "$CXXABI")
 UNWIND=$("$CC" -print-file-name=libunwind.a)
 if [ -f "$UNWIND" ]; then ARCHIVES+=("$UNWIND"); fi
 # NDK compiler-rt supplies outlined ARM64 atomics, integer arithmetic,
@@ -39,7 +49,7 @@ sudo apt-get install -y lld
 LD=/usr/bin/ld.lld
 "$LD" --version
 "$LD" --help | grep -- --force-group-allocation
-"$LD" -r --force-group-allocation -o "$D/combined.o" "$D/engine.o" \
+"$LD" -r --force-group-allocation -o "$D/combined.o" "${OBJECTS[@]}" \
   --start-group "${ARCHIVES[@]}" --end-group
 "$OBJ" --keep-global-symbols="$D/exports.txt" "$D/combined.o" "$D/private.o"
 "$NM" --format=posix --extern-only --defined-only "$D/private.o" \
@@ -49,7 +59,7 @@ diff -u "$D/exports.txt" "$D/actual-exports.txt"
 # Do not weaken this check: even optional crypto hooks must not resolve
 # against Cronet. The pinned source now uses its default allocator.
 # Never allow unresolved BoringSSL/ngtcp2 calls to bind to Cronet by accident.
-if grep -Eq '[[:space:]](SSL_|TLS_|EVP_|CRYPTO_|ERR_|X509_|BIO_|OPENSSL_|ngtcp2_|_ZN4bssl)' "$D/undefined.txt"; then
+if grep -Eq '[[:space:]](SSL_|TLS_|EVP_|CRYPTO_|ERR_|X509_|BIO_|OPENSSL_|ngtcp2_|nghttp3_|_ZN4bssl)' "$D/undefined.txt"; then
   cat "$D/undefined.txt" >&2
   echo 'Unresolved private crypto/QUIC symbols' >&2; exit 1
 fi
@@ -69,7 +79,8 @@ grep -Eq 'Machine:[[:space:]]+AArch64' "$D/link-check.elf.txt"
 cat "$D/link-check.elf.txt"
 # The engine is already in the archive: do not let cgo compile it a second time.
 # The checkout is disposable and the tracked original remains in Git.
-mv "$ENGINE" "$D/engine.c.saved"
+mkdir -p "$D/source-backup"
+mv "$SRC"/*.c "$D/source-backup/"
 printf 'MIRZAQUIC_PRIVATE_ABI_EXPORTS=%s\n' "$(wc -l < "$D/exports.txt")"
 echo 'MIRZAQUIC_PRIVATE_LINK_CHECK=PASS'
 sha256sum "$D/libmirzaquic-private.a"
