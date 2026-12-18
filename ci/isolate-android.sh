@@ -72,7 +72,22 @@ fi
 "$AR" rcs "$D/libmirzaquic-private.a" "$D/private.o"
 # Link the complete private object with Android system libraries once before
 # gomobile; this detects unresolved runtime dependencies early.
-"$CC" -shared -Wl,--no-undefined -Wl,--whole-archive "$D/libmirzaquic-private.a" \
+
+# These callbacks are supplied by cgo during final libbox linking.
+# Temporary symbols exist only in the standalone link check.
+cat > "$D/check-callbacks.S" <<'ASM'
+.text
+.global mq_go_verify
+mq_go_verify:
+    brk #0
+.global mqGoRealmIntercept
+mqGoRealmIntercept:
+    brk #0
+ASM
+
+"$CC" -c "$D/check-callbacks.S" -o "$D/check-callbacks.o"
+
+"$CC" "$D/check-callbacks.o" -shared -Wl,--no-undefined -Wl,--whole-archive "$D/libmirzaquic-private.a" \
   -Wl,--no-whole-archive -ldl -lm -llog -o "$D/link-check.so"
 "$BIN/llvm-readelf" -h "$D/link-check.so" > "$D/link-check.elf.txt"
 grep -Eq 'Machine:[[:space:]]+AArch64' "$D/link-check.elf.txt"
