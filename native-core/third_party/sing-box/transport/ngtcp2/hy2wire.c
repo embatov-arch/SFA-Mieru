@@ -1,3 +1,13 @@
+
+#include <openssl/rand.h>
+#include <sys/types.h>
+#include <stddef.h>
+
+static ssize_t mq_secure_random(void *buf, size_t len, unsigned int flags) {
+    (void)flags;
+    return RAND_bytes(buf, len) == 1 ? (ssize_t)len : -1;
+}
+
 //go:build linux && cgo && with_ngtcp2
 
 /* Derived from splify2/steer, src/proto/hysteria2/hy2wire.{c,h},
@@ -79,7 +89,7 @@ static void w_pad(struct wr *w, size_t n) {
     if (!n) return;
     if (w->over || n > w->cap - w->n) { w->over = 1; return; }
     uint8_t *r = w->p + w->n;
-    if (getrandom(r, n, 0) != (ssize_t)n) memset(r, 0x55, n);
+    if (mq_secure_random(r, n, 0) != (ssize_t)n) memset(r, 0x55, n);
     for (size_t i = 0; i < n; i++) r[i] = (uint8_t)al[r[i] % (sizeof al - 1)];
     w->n += n;
 }
@@ -347,7 +357,7 @@ size_t hy2_salamander_tx_salt(const struct hy2_salamander *s, const uint8_t salt
 
 size_t hy2_salamander_tx(void *user, uint8_t *dst, const uint8_t *src, size_t n) {
     uint8_t salt[HY2_SALT];
-    if (getrandom(salt, sizeof salt, 0) != (ssize_t)sizeof salt) return 0;
+    if (mq_secure_random(salt, sizeof salt, 0) != (ssize_t)sizeof salt) return 0;
     return hy2_salamander_tx_salt(user, salt, dst, src, n);
 }
 
@@ -373,7 +383,7 @@ size_t hy2_salamander_rx(void *user, uint8_t *dst, const uint8_t *src, size_t n)
 
 static uint32_t gk_rand(uint32_t n) {
     uint32_t r;
-    if (getrandom(&r, sizeof r, 0) != (ssize_t)sizeof r) r = (uint32_t)time(NULL) * 2654435761u;
+    if (mq_secure_random(&r, sizeof r, 0) != (ssize_t)sizeof r) r = (uint32_t)time(NULL) * 2654435761u;
     return n <= 1 ? 0 : r % n;
 }
 
@@ -424,7 +434,7 @@ int hy2_gecko_tx(void *user, const uint8_t *src, size_t n,
         frame[2] = (uint8_t)(i << 4 | (chunks & 0x0f));
         frame[3] = (uint8_t)(pad >> 8);
         frame[4] = (uint8_t)pad;
-        if (pad && getrandom(frame + GK_HDR, pad, 0) != (ssize_t)pad) memset(frame + GK_HDR, 0x5a, pad);
+        if (pad && mq_secure_random(frame + GK_HDR, pad, 0) != (ssize_t)pad) memset(frame + GK_HDR, 0x5a, pad);
         memcpy(frame + GK_HDR + pad, src + start, clen);
         size_t l = hy2_salamander_tx(&g->sm, wire, frame, GK_HDR + pad + clen);
         if (!l) return -1;
