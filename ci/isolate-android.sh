@@ -27,7 +27,7 @@ for src in "$SRC"/*.c; do
 done
 
 "$NM" --format=posix --extern-only --defined-only "${OBJECTS[@]}" \
-  | awk '$1 ~ /^(mq_|xqc_)/ {print $1}' \
+  | awk '$1 ~ /^(mq_|xqc_|hy2_|tuic_)/ {print $1}' \
   | LC_ALL=C sort -u > "$D/exports.txt"
 test -s "$D/exports.txt"
 for api in mq_new mq_free mq_step mq_write_some mq_read mq_send_datagram mq_recv_datagram_out mq_wake_new; do
