@@ -1,11 +1,12 @@
 name: SFA MirzaQUIC CI and ARM64 APK
 on:
   push:
-    branches: [main]
+    branches: [main, integrate/native-alpha17]
     paths:
       - '.github/workflows/build.yml'
       - 'ci/**'
       - 'modules/**'
+      - 'native-core/**'
   workflow_dispatch:
 permissions:
   contents: read
@@ -43,7 +44,7 @@ jobs:
         run: |
           sdkmanager 'platforms;android-37.1' 'ndk;28.0.13004108'
           echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
-      - name: Apply tested TUIC overlay
+      - name: Install shared native alpha17 core
         run: bash ci/overlay.sh
       - name: Install official gomobile tools before setting cross-link flags
         working-directory: sing-box

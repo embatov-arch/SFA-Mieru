@@ -16,6 +16,12 @@ fetch_pin() {
 }
 fetch_pin https://github.com/google/boringssl.git ed9209cff8b5a2fbc6c10050f29b3355048bda85 "$W/src/boringssl"
 fetch_pin https://github.com/ngtcp2/ngtcp2.git 6a22a4d7a111f6b52391910e40ad3681a09cfb9c "$W/src/ngtcp2"
+
+fetch_pin https://github.com/ngtcp2/nghttp3.git dc83309ca5fd2beb91cc5c030a2d30525e9f2a00 "$W/src/nghttp3"
+git -C "$W/src/nghttp3" submodule update --init --depth 1 lib/sfparse
+
+python3 "$ROOT/native-core/scripts/prepare-ngtcp2-brutal.py" "$W/src/ngtcp2"
+
 COMMON=(-DCMAKE_BUILD_TYPE=Release -DCMAKE_POSITION_INDEPENDENT_CODE=ON -DBUILD_TESTING=OFF)
 case "$TARGET" in
  linux) EXTRA=(); RUNTIME='-lstdc++ -lpthread -ldl' ;;
@@ -52,7 +58,19 @@ cmake --install "$W/build/ngtcp2"
 NG="$W/install/lib/libngtcp2.a"
 NGSSL="$W/install/lib/libngtcp2_crypto_boringssl.a"
 test -f "$NG" && test -f "$NGSSL"
-sha256sum "$NG" "$NGSSL" "$SSL" "$CRYPTO"
+
+cmake -S "$W/src/nghttp3" -B "$W/build/nghttp3" -G Ninja "${COMMON[@]}" "${EXTRA[@]}" \
+ -DCMAKE_INSTALL_PREFIX="$W/install" -DCMAKE_INSTALL_LIBDIR=lib \
+ -DENABLE_LIB_ONLY=ON -DENABLE_SHARED_LIB=OFF -DENABLE_STATIC_LIB=ON
+
+cmake --build "$W/build/nghttp3" --parallel "$(nproc)"
+cmake --install "$W/build/nghttp3"
+
+H3="$W/install/lib/libnghttp3.a"
+test -f "$H3"
+
+sha256sum "$NG" "$NGSSL" "$SSL" "$CRYPTO" "$H3"
+
 if [ "$TARGET" = android ]; then
   bash "$ROOT/ci/isolate-android.sh" "$W" "$NGSSL" "$NG" "$SSL" "$CRYPTO" "$CXXSTATIC" "$CXXABI"
   LINK_FLAGS="$W/build/mirzaquic-private/libmirzaquic-private.a -ldl -lm -llog"
