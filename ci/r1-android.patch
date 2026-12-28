@@ -1,0 +1,241 @@
+diff --git a/box.go b/box.go
+index ddf14f2..2ab6aab 100644
+--- a/box.go
++++ b/box.go
+@@ -312,9 +312,6 @@ func New(options Options) (*Box, error) {
+ 		} else {
+ 			tag = F.ToString(i)
+ 		}
+-		if policy, ok := inboundOptions.Options.(interface{ SetRoutePolicy([]byte) }); ok {
+-			policy.SetRoutePolicy(options.RawMessage)
+-		}
+ 		err = inboundManager.Create(
+ 			ctx,
+ 			router,
+@@ -326,6 +323,11 @@ func New(options Options) (*Box, error) {
+ 		if err != nil {
+ 			return nil, E.Cause(err, "initialize inbound[", i, "]")
+ 		}
++		if instance, found := inboundManager.Get(tag); found {
++			if policy, ok := instance.(interface{ SetRoutePolicy([]byte) }); ok {
++				policy.SetRoutePolicy(options.RawMessage)
++			}
++		}
+ 	}
+ 	for i, serviceOptions := range options.Services {
+ 		var tag string
+diff --git a/experimental/libbox/service.go b/experimental/libbox/service.go
+index a3fddf2..6af02a5 100644
+--- a/experimental/libbox/service.go
++++ b/experimental/libbox/service.go
+@@ -55,34 +55,43 @@ func (w *platformInterfaceWrapper) UsePlatformInterface() bool {
+ }
+ 
+ func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
++	if err := w.OpenZeptunFD(options, platformOptions); err != nil {
++		return nil, err
++	}
++	return tun.New(*options)
++}
++
++// OpenZeptunFD keeps VpnService in charge of routes and application filters.
++// The caller owns only the duplicate. No second stack reads this descriptor.
++func (w *platformInterfaceWrapper) OpenZeptunFD(options *tun.Options, platformOptions option.TunPlatformOptions) error {
+ 	if len(options.IncludeUID) > 0 || len(options.ExcludeUID) > 0 {
+-		return nil, E.New("platform: unsupported uid options")
++		return E.New("platform: unsupported uid options")
+ 	}
+ 	if len(options.IncludeAndroidUser) > 0 {
+-		return nil, E.New("platform: unsupported android_user option")
++		return E.New("platform: unsupported android_user option")
+ 	}
+ 	routeRanges, err := options.BuildAutoRouteRanges(true)
+ 	if err != nil {
+-		return nil, err
++		return err
+ 	}
+ 	tunFd, err := w.iif.OpenTun(&tunOptions{options, routeRanges, platformOptions})
+ 	if err != nil {
+-		return nil, err
++		return err
+ 	}
+ 	options.Name, err = getTunnelName(tunFd)
+ 	if err != nil {
+-		return nil, E.Cause(err, "query tun name")
++		return E.Cause(err, "query tun name")
+ 	}
+ 	options.InterfaceMonitor.RegisterMyInterface(options.Name)
+ 	dupFd, err := dup(int(tunFd))
+ 	if err != nil {
+-		return nil, E.Cause(err, "dup tun file descriptor")
++		return E.Cause(err, "dup tun file descriptor")
+ 	}
+ 	options.FileDescriptor = dupFd
+ 	w.myTunName = options.Name
+ 	w.myTunAddress = myTunAddress(options)
+ 	w.iif.RegisterMyInterface(options.Name)
+-	return tun.New(*options)
++	return nil
+ }
+ 
+ func (w *platformInterfaceWrapper) ProcessPlatformOptions(options option.TunPlatformOptions) error {
+diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
+index cb64361..2dbf2bc 100644
+--- a/protocol/zeptun/inbound.go
++++ b/protocol/zeptun/inbound.go
+@@ -1,8 +1,8 @@
+-// Linux, one Zeptun instance and one sing-box router per process.
++// Android VpnService, one Zeptun instance per process.
+ package zeptun
+ 
+ /*
+-#cgo LDFLAGS: -L${SRCDIR} -lzeptun
++#cgo LDFLAGS: ${SRCDIR}/libzeptun.a
+ #include <stdlib.h>
+ #include "zeptun.h"
+ void bind_box(void);
+@@ -24,22 +24,20 @@ import (
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/adapter/inbound"
+ 	"github.com/sagernet/sing-box/log"
++	"github.com/sagernet/sing-box/option"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	"golang.org/x/sys/unix"
++	"slices"
+ )
+ 
+ // R1 exposes process-wide C callbacks. An active instance owns them until
+ // zeptun_destroy has joined the workers and all pending dials have returned.
+ var active atomic.Pointer[Inbound]
+ 
+-type Options struct {
+-	Device string `json:"zeptun_config"`
+-	simple bool
+-}
+-
+-func (o *Options) SetRoutePolicy(raw []byte) { o.simple = plainPolicy(raw) }
+-
+ type Inbound struct {
++	mobile
++	networkMu                                             sync.Mutex
++	engine                                                *C.Zeptun
+ 	router                                                adapter.Router
+ 	tag                                                   string
+ 	cfg                                                   []byte
+@@ -55,19 +53,24 @@ func RegisterInbound(registry *inbound.Registry) {
+ 	inbound.Register(registry, "tun", NewInbound)
+ }
+ 
+-func NewInbound(_ context.Context, router adapter.Router, _ log.ContextLogger, tag string, opts Options) (adapter.Inbound, error) {
+-	if opts.Device == "" {
+-		return nil, fmt.Errorf("tun requires zeptun_config")
+-	}
+-	cfg, err := os.ReadFile(opts.Device)
+-	if err != nil {
++func NewInbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, opts option.TunInboundOptions) (adapter.Inbound, error) {
++	z := &Inbound{router: router, tag: tag, jobs: make(map[int]*pending)}
++	if err := z.configure(ctx, logger, opts); err != nil {
+ 		return nil, err
+ 	}
+-	if err = validateDevice(cfg); err != nil {
+-		return nil, err
++	return z, nil
++}
++
++func (z *Inbound) SetRoutePolicy(raw []byte) { z.simpleRoutes = plainPolicy(raw) }
++
++func (z *Inbound) InterfaceUpdated(_ context.Context) {
++	z.networkMu.Lock()
++	defer z.networkMu.Unlock()
++	if z.engine != nil {
++		C.zeptun_network_changed(z.engine, 0)
+ 	}
+-	return &Inbound{router: router, tag: tag, cfg: cfg, simpleRoutes: opts.simple, jobs: make(map[int]*pending)}, nil
+ }
++
+ func (z *Inbound) Tag() string  { return z.tag }
+ func (z *Inbound) Type() string { return "tun" }
+ 
+@@ -80,6 +83,9 @@ func (z *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 		return fmt.Errorf("only one Zeptun inbound can run per process")
+ 	}
+ 	scope.Add(func() error { active.Store(nil); return nil })
++	if err := z.openVPN(scope); err != nil {
++		return err
++	}
+ 	text := C.CString(string(z.cfg))
+ 	defer C.free(unsafe.Pointer(text))
+ 	var engine *C.Zeptun
+@@ -104,7 +110,14 @@ func (z *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	if err := check(C.zeptun_start(engine)); err != nil {
+ 		return err
+ 	}
++	z.networkMu.Lock()
++	z.engine = engine
++	z.networkMu.Unlock()
++	z.logger.Info("Zeptun R1 active on ", z.device.Name, ", mtu=", z.device.MTU)
+ 	scope.Add(func() error {
++		z.networkMu.Lock()
++		z.engine = nil
++		z.networkMu.Unlock()
+ 		var stats C.ZeptunStats
+ 		if C.zeptun_stats(engine, &stats) == 0 {
+ 			fmt.Fprintf(os.Stderr, "R1 rx_dropped=%d tx_dropped=%d udp_dropped=%d pool_exhausted=%d dns_hijacked=%d\n", stats.rx_dropped, stats.tx_dropped, stats.udp_dropped, stats.pool_exhausted, stats.dns_hijacked)
+@@ -157,7 +170,9 @@ func (z *Inbound) transfer(c io.Closer) int {
+ // Everything else, including DNS, sniffing and rejections, uses the full router.
+ func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, framed *C.uint8_t) int {
+ 	var out adapter.Outbound
+-	if z.simpleRoutes {
++	if meta.Destination.Port == 53 && slices.Contains(z.dns, meta.Destination.Addr) {
++		meta.Protocol = "dns"
++	} else if z.simpleRoutes {
+ 		d := z.router.PreMatch(meta, nil)
+ 		if d.Action == adapter.PreMatchContinue && d.Outbound != nil && d.Outbound.Type() == "direct" {
+ 			out = d.Outbound
+diff --git a/protocol/zeptun/router.go b/protocol/zeptun/router.go
+index c1c2037..e6fa708 100644
+--- a/protocol/zeptun/router.go
++++ b/protocol/zeptun/router.go
+@@ -4,7 +4,7 @@ import (
+ 	"context"
+ 	"encoding/binary"
+ 	"encoding/json"
+-	"fmt"
++
+ 	"io"
+ 	"net"
+ 	"os"
+@@ -88,33 +88,6 @@ func plainPolicy(data []byte) bool {
+ 	return true
+ }
+ 
+-func validateDevice(raw []byte) error {
+-	var d struct {
+-		Stack struct {
+-			Mode string
+-			NAT  string `json:"udp_nat"`
+-			ICMP string
+-		}
+-		Handler struct{ Kind string }
+-		DNS     struct {
+-			Resolved *bool `json:"systemd_resolved"`
+-			Hijack   bool
+-			Fake     bool `json:"fake_ip"`
+-			Upstream json.RawMessage
+-		}
+-		Route struct {
+-			Redirect bool `json:"auto_redirect"`
+-		}
+-	}
+-	if err := json.Unmarshal(raw, &d); err != nil {
+-		return err
+-	}
+-	if d.Stack.Mode != "userspace" || d.Stack.NAT != "address_port" || d.Stack.ICMP != "drop" || d.Handler.Kind != "direct" || d.Route.Redirect || d.DNS.Resolved == nil || *d.DNS.Resolved || d.DNS.Hijack || d.DNS.Fake || len(d.DNS.Upstream) > 0 {
+-		return fmt.Errorf("requires userspace, address_port, icmp drop and direct socket handler; set dns.systemd_resolved=false and route DNS only in sing-box")
+-	}
+-	return nil
+-}
+-
+ // One connected Unix pair per routed flow. Go owns the router side, Zig the other.
+ // The TCP setup signal is separate so sniffing can read the first payload.
+ func (z *Inbound) handoff(m adapter.InboundContext) int {

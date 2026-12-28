@@ -1,7 +1,7 @@
-name: SFA MirzaQUIC CI and ARM64 APK
+name: SFA MirzaQUIC + Zeptun R1 ARM64 APK
 on:
   push:
-    branches: [main]
+    branches: [main, 'experiment/zeptun-r1-android']
     paths:
       - '.github/workflows/build.yml'
       - 'ci/**'
@@ -30,6 +30,21 @@ jobs:
           path: sing-box-for-android
           submodules: recursive
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: embatov-arch/2s-ui-mirza
+          ref: e1f5b4af7aaaacf469b424758e6d5719855d716f
+          path: r1
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: Noisemux/zeptun
+          ref: ec93fcce9b5554bfc420f04fb22b5ed57cc1a41c
+          path: zeptun
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: '0.17.1'
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.4'
@@ -68,9 +83,11 @@ jobs:
           printf '%s' "$SFA_KEYSTORE" | base64 -d > "$k"
           keytool -list -keystore "$k" -storepass:env SFA_PASSWORD -alias sfa-quic >/dev/null
           echo 'SIGNING_PREFLIGHT=PASS'
+      - name: Integrate R1 and build its Android ARM64 archive
+        run: bash ci/zeptun-android.sh
       - name: Build pinned native dependencies for Android ARM64
         run: bash ci/native-build.sh android
-      - name: Build Android ARM64 libbox with ngtcp2
+      - name: Build Android ARM64 libbox with Zeptun R1 and ngtcp2
         run: |
           set -Eeuo pipefail
           python3 ci/android-builder.py
@@ -92,10 +109,11 @@ jobs:
           elf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
           "$elf" -h "$so" | grep -E 'Machine:[[:space:]]+AArch64'
           "$elf" -d "$so" | tee /tmp/mirzaquic-libbox-dynamic.txt
-          if grep -Eq 'NEEDED.*\[(libssl|libcrypto|libngtcp2|libc\+\+_shared)[^]]*\]' /tmp/mirzaquic-libbox-dynamic.txt; then
+          if grep -Eq 'NEEDED.*\[(libzeptun|libssl|libcrypto|libngtcp2|libc\+\+_shared)[^]]*\]' /tmp/mirzaquic-libbox-dynamic.txt; then
             echo 'Unexpected shared crypto/C++ dependency' >&2; exit 1
           fi
-          echo 'LIBBOX_ELF=PASS'
+          grep -aFq 'Zeptun R1 active on ' "$so"
+          echo 'LIBBOX_ELF=PASS R1=linked'
       - name: Build signed ARM64 Release APK
         working-directory: sing-box-for-android
         env:
@@ -121,7 +139,7 @@ jobs:
       - name: Upload ARM64 APK
         uses: actions/upload-artifact@v4
         with:
-          name: SFA-MirzaQUIC-alpha17-arm64-release
+          name: SFA-MirzaQUIC-Zeptun-R1-alpha17-arm64-release
           path: dist/*.apk
           if-no-files-found: error
           compression-level: 0

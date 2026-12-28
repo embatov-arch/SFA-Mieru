@@ -1,7 +1,24 @@
-# SFA-Mieru / MirzaQUIC
+# SFA MirzaQUIC + Zeptun R1
 
-This repository now builds the official SFA 1.15.0-alpha.17 ARM64 client with an experimental ngtcp2 1.26.0 + BoringSSL TUIC v5 outbound. The old experimental modules are no longer used. The existing app ID and release signing setup are retained. The transport remains a separate module; the stock server is unchanged.
+Experimental Android ARM64 client based on SFA 1.15.0-alpha.17. The release keeps
+the MirzaQUIC application ID and signing credentials. GitHub Actions builds and
+signs the APK. Download the ARM64 artifact from the branch workflow.
 
-GitHub Actions first builds the Linux baseline and native client and tests SOCKS/TUN, TCP/UDP and half-close in isolated namespaces. The Android job then builds the native dependencies with NDK, produces libbox.aar, signs the ARM64 APK and uploads it as an artifact. No build runs on the production VPS.
+Use an ordinary sing-box profile with one TUN inbound in Android VPN mode.
+Android configures routes, DNS, MTU and per-app filters. Zeptun R1 reads the
+duplicated VPN descriptor and forwards flows to the sing-box router. The startup
+log contains `Zeptun R1 active on` with the interface name and MTU. No separate
+native installation or lab configuration is needed.
 
-See `ci/source-manifest.txt` for source pins. This is an experimental client, not a pure-Go QUIC port. Native TUIC currently supports verified DNS server names, system or explicit CA files, native DATAGRAM relay and BBR/CUBIC/New Reno; unsupported configuration options are rejected, not silently ignored. Android device interoperability, power consumption, and Wi-Fi/mobile network migration still require verification. Other protocols still use their original transports.
+This variant uses the R1 userspace stack even for profiles with a legacy stack
+setting. It uses address-and-port UDP mappings, drops ICMP and defaults to MTU
+1500 when omitted. Root auto-redirect, multiple TUNs and multiqueue are unsupported.
+The Android build retains the MirzaQUIC ngtcp2 TUIC overlay and the SFA Naive
+outbound build tag. Network changes notify R1. Reconnection, performance and
+battery use still require device testing.
+
+Source revisions are pinned in `ci/source-manifest.txt`. The R1 checkout supplies
+the native patch, socket bridge, router and DoH fix. The Android adaptation is
+in `ci/r1-android.patch` and `modules/zeptun/mobile.go`. The NDK and Zig produce
+a static ARM64 archive linked into libbox. The workflow checks the archive
+exports, final AAR and APK contents, architecture and APK signature.
