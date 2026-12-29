@@ -4,19 +4,32 @@ The signed ARM64 APK uses the standard sing-box 1.15.0-alpha.17 protocol
 implementations, including TUIC, Hysteria2 and Naive. The custom ngtcp2
 transport and its private crypto build have been removed from this variant.
 The application ID and signing key stay the same as the previous Android
-experiment. Version code 757 allows an in-place update from 756.
+experiment. Version code 758 allows an in-place update from 757.
 
 The Android VPN service configures routes, DNS, MTU and per-app filters.
 Zeptun R1 owns packet processing on a duplicated VPN descriptor. The shared
-TCP and UDP buffer exchange comes from R1 revision `a09bd80b`. The Android
+TCP and UDP buffer exchange comes from R1 revision `765737e5`. The Android
 patch adapts the relay to the alpha.17 connection manager and retains the
-DoH deadline fix. The startup log includes `shared TCP/UDP a09bd80b`.
+DoH deadline fix. The startup log includes `shared TCP/UDP 765737e5`.
 
 Use a normal sing-box profile with one TUN inbound in VPN mode. Android
 does not supply GSO metadata on this VPN descriptor. The R1 userspace stack
 uses address-and-port UDP mappings and drops ICMP. Root auto-redirect,
 multiple TUNs and multiqueue are unsupported.
 
-GitHub Actions produces `SFA-Zeptun-R1-a09bd80b-arm64-v8a.apk` as a build
+GitHub Actions produces `SFA-Zeptun-R1-765737e5-arm64-v8a.apk` as a build
 artifact. See `ci/source-manifest.txt` for the pinned revisions. Performance
 and network changes still need measurement on a device.
+
+## Incremental builds
+
+GitHub Actions caches the ARM64 archive, libbox.aar and the signed APK
+separately. Native sources and toolchain pins determine the archive.
+The shared bridge, DoH patch, Android adapter and native archive determine
+libbox. The client revision, packaging scripts, version and public signing
+certificate also contribute to the APK key. Signing files stay outside
+the artifact and cache paths.
+
+The aar dispatch target checks libbox alone. The apk target verifies the
+signed release. The all target requests both verifiers. Missing components
+are rebuilt on demand. A verifier edit reuses its compiled input when cached.

@@ -1,147 +1,295 @@
-name: SFA Zeptun R1 ARM64 APK
+name: SFA · Zeptun R1 ARM64
 on:
   push:
     branches: [main, 'experiment/zeptun-r1-android']
-    paths:
-      - '.github/workflows/build.yml'
-      - 'ci/**'
-      - 'modules/**'
+    paths: ['.github/workflows/build.yml','ci/**','modules/**']
   workflow_dispatch:
+    inputs:
+      target:
+        description: Reuse compiled components and run selected verification
+        type: choice
+        options: [apk, aar, all]
+        default: apk
 permissions:
   contents: read
+
 jobs:
-  android:
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+  plan:
+    name: Select Android components
+    runs-on: ubuntu-24.04
+    outputs:
+      r1: ${{ steps.source.outputs.r1 }}
+      singbox: ${{ steps.source.outputs.singbox }}
+      sfa: ${{ steps.source.outputs.sfa }}
+      go: ${{ steps.source.outputs.go }}
+      zig: ${{ steps.source.outputs.zig }}
+      ndk: ${{ steps.source.outputs.ndk }}
+      sdk: ${{ steps.source.outputs.sdk }}
+      java: ${{ steps.source.outputs.java }}
+      zeptun: ${{ steps.source.outputs.zeptun }}
+      short: ${{ steps.source.outputs.short }}
+      version_code: ${{ steps.source.outputs.version_code }}
+      apk_needed: ${{ steps.source.outputs.apk_needed }}
+      force_aar: ${{ steps.source.outputs.force_aar }}
+      native: ${{ steps.keys.outputs.native }}
+      aar: ${{ steps.keys.outputs.aar }}
+      apk: ${{ steps.keys.outputs.apk }}
+      cert: ${{ steps.signing.outputs.cert }}
+      need_aar: ${{ steps.apk.outputs.cache-hit != 'true' || steps.source.outputs.force_aar == 'true' }}
+      need_native: ${{ steps.aar.outputs.cache-hit != 'true' && (steps.apk.outputs.cache-hit != 'true' || steps.source.outputs.force_aar == 'true') }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
+          fetch-depth: 2
           persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: SagerNet/sing-box
-          ref: fcb5e9cd7eff1c0db45843c2e446783df2f7683e
-          path: sing-box
-          persist-credentials: false
-      - uses: actions/checkout@v4
-        with:
-          repository: SagerNet/sing-box-for-android
-          ref: c9ca21f80d058662ad023b7c4d5997cc621d8a5d
-          path: sing-box-for-android
-          submodules: recursive
-          persist-credentials: false
-      - uses: actions/checkout@v4
+      - id: source
+        env:
+          MODE: ${{ inputs.target || 'push' }}
+          BEFORE: ${{ github.event.before }}
+        run: python3 ci/parts.py plan >> "$GITHUB_OUTPUT"
+      - name: Read public signing certificate
+        id: signing
+        if: steps.source.outputs.apk_needed == 'true'
+        env:
+          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
+          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
+        run: bash ci/preflight.sh
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: embatov-arch/2s-ui-mirza
-          ref: a09bd80b5050753f13d815a099a7f16db09e1e68
+          ref: ${{ steps.source.outputs.r1 }}
           path: r1
           persist-credentials: false
-      - uses: actions/checkout@v4
+      - id: keys
+        env:
+          CERT: ${{ steps.signing.outputs.cert }}
+        run: python3 ci/parts.py keys >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        id: apk
+        if: steps.source.outputs.apk_needed == 'true'
+        with:
+          lookup-only: true
+          path: out/release.apk
+          key: ${{ steps.keys.outputs.apk }}
+      - uses: actions/cache/restore@v4
+        id: aar
+        if: steps.apk.outputs.cache-hit != 'true' || steps.source.outputs.force_aar == 'true'
+        with:
+          lookup-only: true
+          path: out/libbox.aar
+          key: ${{ steps.keys.outputs.aar }}
+
+  native:
+    name: Zeptun · libzeptun.a
+    needs: plan
+    if: needs.plan.outputs.need_native == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: component
+        with:
+          path: native-out
+          key: ${{ needs.plan.outputs.native }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          repository: embatov-arch/2s-ui-mirza
+          ref: ${{ needs.plan.outputs.r1 }}
+          path: r1
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.component.outputs.cache-hit != 'true'
         with:
           repository: Noisemux/zeptun
-          ref: ec93fcce9b5554bfc420f04fb22b5ed57cc1a41c
+          ref: ${{ needs.plan.outputs.zeptun }}
           path: zeptun
           persist-credentials: false
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        if: steps.component.outputs.cache-hit != 'true'
         with:
-          version: '0.17.1'
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.4'
-          cache: true
-          cache-dependency-path: sing-box/go.sum
+          version: ${{ needs.plan.outputs.zig }}
       - uses: actions/setup-java@v4
+        if: steps.component.outputs.cache-hit != 'true'
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: ${{ needs.plan.outputs.java }}
       - uses: android-actions/setup-android@v4
-      - name: SDK and NDK (same official client baseline)
-        run: |
-          sdkmanager 'platforms;android-37.1' 'ndk;28.0.13004108'
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/28.0.13004108" >> "$GITHUB_ENV"
-      - name: Install official gomobile tools
-        working-directory: sing-box
-        run: |
-          make lib_install
-          export PATH="$(go env GOPATH)/bin:$PATH"
-          gomobile init
-          echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
-      - name: Keep the installed application ID and increase the version code
-        run: python3 ci/android-app.py
-      - name: Check APK signing configuration before expensive compilation
+        if: steps.component.outputs.cache-hit != 'true'
+      - name: Install pinned Android toolchain
+        if: steps.component.outputs.cache-hit != 'true'
         env:
-          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
-          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
+          NDK: ${{ needs.plan.outputs.ndk }}
+          SDK: ${{ needs.plan.outputs.sdk }}
         run: |
-          set -Eeuo pipefail
-          : "${SFA_KEYSTORE:?Missing signing keystore secret}"
-          : "${SFA_PASSWORD:?Missing signing password secret}"
-          umask 077
-          k=$(mktemp)
-          trap 'rm -f "$k"' EXIT
-          printf '%s' "$SFA_KEYSTORE" | base64 -d > "$k"
-          keytool -list -keystore "$k" -storepass:env SFA_PASSWORD -alias sfa-quic >/dev/null
-          echo 'SIGNING_PREFLIGHT=PASS'
-      - name: Integrate R1 and build its Android ARM64 archive
-        run: bash ci/zeptun-android.sh
-      - name: Build ARM64 libbox with stock protocols and shared Zeptun R1 buffers
-        run: |
-          set -Eeuo pipefail
-          python3 ci/android-builder.py
-          mkdir -p sing-box-for-android/app/libs
-          cd sing-box
-          # Host launcher is pure Go. gomobile enables cgo for its Android target.
-          CGO_ENABLED=0 go run ./cmd/internal/build_libbox -target android -platform android/arm64
-      - name: Validate AAR
-        run: |
-          set -Eeuo pipefail
-          a=sing-box-for-android/app/libs/libbox.aar
-          test -s "$a"
-          unzip -tq "$a"
-          unzip -Z1 "$a" | grep -Fx classes.jar
-          unzip -Z1 "$a" | grep -Fx 'jni/arm64-v8a/libbox.so'
-          so=$(mktemp)
-          trap 'rm -f "$so"' EXIT
-          unzip -p "$a" jni/arm64-v8a/libbox.so > "$so"
-          elf="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-readelf"
-          "$elf" -h "$so" | grep -E 'Machine:[[:space:]]+AArch64'
-          "$elf" -d "$so" | tee "$RUNNER_TEMP/r1-libbox-dynamic.txt"
-          if grep -Eq 'NEEDED.*\[(libzeptun|libssl|libcrypto|libngtcp2|libc\+\+_shared)[^]]*\]' "$RUNNER_TEMP/r1-libbox-dynamic.txt"; then
-            echo 'Unexpected shared crypto/C++ dependency' >&2; exit 1
-          fi
-          grep -aFq 'Zeptun R1 active on ' "$so"
-          grep -aFq 'shared TCP/UDP a09bd80b' "$so"
-          if grep -aEq 'mirzaquic/ngtcp2|with_ngtcp2|ngtcp2_conn_client_new' "$so"; then
-            echo 'Unexpected custom TUIC transport in libbox' >&2
-            exit 1
-          fi
-          echo 'LIBBOX_ELF=PASS R1=a09bd80b'
-      - name: Build signed ARM64 Release APK
-        working-directory: sing-box-for-android
-        env:
-          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
-          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
-        run: |
-          set -Eeuo pipefail
-          test -n "$SFA_KEYSTORE" && test -n "$SFA_PASSWORD"
-          umask 077
-          trap 'rm -f app/release.keystore local.properties' EXIT
-          printf '%s' "$SFA_KEYSTORE" | base64 -d > app/release.keystore
-          printf 'KEYSTORE_PASS=%s\nALIAS_NAME=sfa-quic\nALIAS_PASS=%s\n' "$SFA_PASSWORD" "$SFA_PASSWORD" > local.properties
-          chmod +x gradlew
-          ./gradlew :app:assembleOtherRelease --no-daemon
-      - name: Verify APK signature and ABI
-        run: |
-          set -Eeuo pipefail
-          python3 ci/apk-verify.py
-          signer=$(find "$ANDROID_HOME/build-tools" -name apksigner -type f | sort -V | tail -n 1)
-          test -n "$signer"
-          "$signer" verify --verbose --print-certs dist/*.apk
-          sha256sum dist/*.apk
-      - name: Upload ARM64 APK
-        uses: actions/upload-artifact@v4
+          sdkmanager "ndk;$NDK"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+      - name: Build ARM64 archive
+        if: steps.component.outputs.cache-hit != 'true'
+        run: bash ci/android-native.sh
+      - uses: actions/cache/save@v4
+        if: steps.component.outputs.cache-hit != 'true'
         with:
-          name: SFA-Zeptun-R1-a09bd80b-arm64-release
+          path: native-out
+          key: ${{ needs.plan.outputs.native }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r1-native-android-arm64
+          path: native-out/
+          if-no-files-found: error
+          compression-level: 3
+          retention-days: 7
+
+  aar:
+    name: sing-box · libbox.aar
+    needs: [plan, native]
+    if: "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.need_aar == 'true' && (needs.plan.outputs.need_native != 'true' || needs.native.result == 'success')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: component
+        with:
+          path: out/libbox.aar
+          key: ${{ needs.plan.outputs.aar }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          repository: embatov-arch/2s-ui-mirza
+          ref: ${{ needs.plan.outputs.r1 }}
+          path: r1
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          repository: SagerNet/sing-box
+          ref: ${{ needs.plan.outputs.singbox }}
+          path: sing-box
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          name: r1-native-android-arm64
+          path: native-out
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          go-version: ${{ needs.plan.outputs.go }}
+          cache-dependency-path: sing-box/go.sum
+      - uses: actions/setup-java@v4
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.java }}
+      - uses: android-actions/setup-android@v4
+        if: steps.component.outputs.cache-hit != 'true'
+      - name: Install pinned Android toolchain
+        if: steps.component.outputs.cache-hit != 'true'
+        env:
+          NDK: ${{ needs.plan.outputs.ndk }}
+          SDK: ${{ needs.plan.outputs.sdk }}
+        run: |
+          sdkmanager "platforms;android-$SDK" "ndk;$NDK"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+      - name: Build ARM64 bindings
+        if: steps.component.outputs.cache-hit != 'true'
+        env:
+          R1: ${{ needs.plan.outputs.r1 }}
+        run: bash ci/zeptun-android.sh
+      - uses: actions/cache/save@v4
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          path: out/libbox.aar
+          key: ${{ needs.plan.outputs.aar }}
+      - name: Restore successful verification of these exact bytes
+        uses: actions/cache@v4
+        id: validation
+        with:
+          key: verified-${{ hashFiles('out/libbox.aar','ci/verify-aar.sh') }}
+          path: aar-verified
+      - name: Verify AArch64, Zeptun and linked dependencies
+        if: steps.validation.outputs.cache-hit != 'true' || needs.plan.outputs.force_aar == 'true'
+        env:
+          R1: ${{ needs.plan.outputs.r1 }}
+        run: |
+          bash ci/verify-aar.sh
+          sha256sum out/libbox.aar > aar-verified
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: r1-libbox-arm64
+          path: out/libbox.aar
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  apk:
+    name: SFA · signed APK
+    needs: [plan, aar]
+    if: "!cancelled() && needs.plan.result == 'success' && needs.plan.outputs.apk_needed == 'true' && (needs.plan.outputs.need_aar != 'true' || needs.aar.result == 'success')"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/cache/restore@v4
+        id: component
+        with:
+          path: out/release.apk
+          key: ${{ needs.plan.outputs.apk }}
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          repository: SagerNet/sing-box-for-android
+          ref: ${{ needs.plan.outputs.sfa }}
+          path: sing-box-for-android
+          submodules: recursive
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          name: r1-libbox-arm64
+          path: out
+      - uses: actions/setup-java@v4
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          distribution: temurin
+          java-version: ${{ needs.plan.outputs.java }}
+      - uses: android-actions/setup-android@v4
+        if: steps.component.outputs.cache-hit != 'true'
+      - name: Install pinned Android toolchain
+        if: steps.component.outputs.cache-hit != 'true'
+        env:
+          NDK: ${{ needs.plan.outputs.ndk }}
+          SDK: ${{ needs.plan.outputs.sdk }}
+        run: |
+          sdkmanager "platforms;android-$SDK" "ndk;$NDK"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/$NDK" >> "$GITHUB_ENV"
+      - name: Sign the release with the existing key
+        if: steps.component.outputs.cache-hit != 'true'
+        env:
+          SFA_KEYSTORE: ${{ secrets.SFA_QUIC_RELEASE_KEYSTORE }}
+          SFA_PASSWORD: ${{ secrets.SFA_QUIC_RELEASE_PASSWORD }}
+        run: bash ci/package.sh
+      - uses: actions/cache/save@v4
+        if: steps.component.outputs.cache-hit != 'true'
+        with:
+          path: out/release.apk
+          key: ${{ needs.plan.outputs.apk }}
+      - name: Verify certificate, app ID, version, ARM64 and embedded R1
+        env:
+          CERT: ${{ needs.plan.outputs.cert }}
+          VERSION_CODE: ${{ needs.plan.outputs.version_code }}
+        run: bash ci/verify-apk.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: SFA-Zeptun-R1-${{ needs.plan.outputs.short }}-arm64-release
           path: dist/*.apk
           if-no-files-found: error
           compression-level: 0

@@ -16,7 +16,7 @@ diff --git a/box.go b/box.go
 diff --git a/experimental/libbox/service.go b/experimental/libbox/service.go
 --- a/experimental/libbox/service.go
 +++ b/experimental/libbox/service.go
-@@ -55,34 +55,43 @@ func (w *platformInterfaceWrapper) UsePlatformInterface() bool {
+@@ -55,34 +55,43 @@
  }
  
  func (w *platformInterfaceWrapper) OpenInterface(options *tun.Options, platformOptions option.TunPlatformOptions) (tun.Tun, error) {
@@ -67,65 +67,6 @@ diff --git a/experimental/libbox/service.go b/experimental/libbox/service.go
  }
  
  func (w *platformInterfaceWrapper) ProcessPlatformOptions(options option.TunPlatformOptions) error {
-diff --git a/route/conn.go b/route/conn.go
---- a/route/conn.go
-+++ b/route/conn.go
-@@ -16,6 +16,7 @@
- 
- 	"github.com/sagernet/sing-box/adapter"
- 	"github.com/sagernet/sing-box/common/dialer"
-+	"github.com/sagernet/sing-box/common/iponly"
- 	"github.com/sagernet/sing-box/common/sniff"
- 	"github.com/sagernet/sing-box/common/tlsfragment"
- 	"github.com/sagernet/sing-box/common/tlsspoof"
-@@ -295,6 +296,26 @@
- 	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
- 		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
- 	}
-+	if shared, ok := conn.(interface {
-+		R1Relay(context.Context, net.PacketConn, *net.UDPConn, time.Duration, N.CloseHandlerFunc)
-+	}); ok {
-+		var raw *net.UDPConn
-+		// Use offload only for a plain IP socket from the selected Direct
-+		// outbound. A NAT, counter or protocol wrapper must retain control.
-+		if out, ok := this.(adapter.Outbound); ok && out.Type() == "direct" && metadata.Destination.IsIP() {
-+			if c, ok := remotePacketConn.(*iponly.PacketConn); ok {
-+				base := c.NetPacketConn
-+				if tracked, ok := base.(*trackedPacketConn); ok {
-+					base = tracked.NetPacketConn
-+				}
-+				if u, ok := base.(*bufio.ExtendedUDPConn); ok {
-+					raw = u.UDPConn
-+				}
-+			}
-+		}
-+		shared.R1Relay(ctx, remotePacketConn, raw, udpTimeout, onClose)
-+		return
-+	}
- 	if udpTimeout > 0 {
- 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
- 	}
-@@ -322,7 +343,19 @@
- }
- 
- func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
--	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
-+	// A borrowed R1 buffer stays valid through the synchronous transfer.
-+	var err error
-+	if r, ok := source.(interface{ R1Upload(net.Conn) error }); ok {
-+		writer := destination
-+		if t, ok := writer.(*trackedConn); ok {
-+			writer = t.Conn
-+		}
-+		err = r.R1Upload(writer)
-+	} else if w, ok := destination.(interface{ R1Download(net.Conn) error }); ok {
-+		err = w.R1Download(source)
-+	} else {
-+		_, err = bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
-+	}
- 	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
- }
- 
 diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
 --- a/protocol/zeptun/inbound.go
 +++ b/protocol/zeptun/inbound.go
@@ -170,8 +111,8 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
  type Inbound struct {
  	exchange
 +	mobile
-+	networkMu sync.Mutex
-+	engine *C.Zeptun
++	networkMu                                             sync.Mutex
++	engine                                                *C.Zeptun
  	router                                                adapter.Router
  	tag                                                   string
  	cfg                                                   []byte
@@ -240,7 +181,7 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
 +	z.networkMu.Lock()
 +	z.engine = engine
 +	z.networkMu.Unlock()
-+	z.logger.Info("Zeptun R1 active on ", z.device.Name, ", mtu=", z.device.MTU, ", shared TCP/UDP a09bd80b")
++	z.logger.Info("Zeptun R1 active on ", z.device.Name, ", mtu=", z.device.MTU, ", shared TCP/UDP @R1_REV@")
  	scope.Add(func() error {
 +		z.networkMu.Lock()
 +		z.engine = nil
@@ -248,18 +189,18 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
  		var stats C.ZeptunStats
  		if C.zeptun_stats(engine, &stats) == 0 {
  			fmt.Fprintf(os.Stderr, "R1 rx_dropped=%d tx_dropped=%d udp_dropped=%d pool_exhausted=%d dns_hijacked=%d\n", stats.rx_dropped, stats.tx_dropped, stats.udp_dropped, stats.pool_exhausted, stats.dns_hijacked)
-@@ -169,8 +179,9 @@
- // Everything else, including DNS, sniffing and rejections, uses the full router.
+@@ -170,8 +180,9 @@
  func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, shared *C.uint8_t) int {
  	var out adapter.Outbound
+ 	var d decision
 -	mode := os.Getenv("R1_LAB")
 -	if z.simpleRoutes && mode != "bridge" && mode != "router" {
 +	if meta.Destination.Port == 53 && slices.Contains(z.dns, meta.Destination.Addr) {
 +		meta.Protocol = "dns"
 +	} else if z.simpleRoutes {
- 		d := z.router.PreMatch(meta, nil)
- 		if d.Action == adapter.PreMatchContinue && d.Outbound != nil && d.Outbound.Type() == "direct" {
- 			out = d.Outbound
+ 		var err error
+ 		d, out, err = z.prepare(ctx, &meta)
+ 		if err != nil {
 diff --git a/protocol/zeptun/router.go b/protocol/zeptun/router.go
 --- a/protocol/zeptun/router.go
 +++ b/protocol/zeptun/router.go
@@ -271,7 +212,7 @@ diff --git a/protocol/zeptun/router.go b/protocol/zeptun/router.go
  
  	"github.com/sagernet/sing-box/adapter"
  	N "github.com/sagernet/sing/common/network"
-@@ -80,33 +79,6 @@
+@@ -83,33 +82,6 @@
  	return true
  }
  
@@ -302,6 +243,102 @@ diff --git a/protocol/zeptun/router.go b/protocol/zeptun/router.go
 -	return nil
 -}
 -
- // Both transports share the same bounded exchange. No payload file descriptors.
- func (z *Inbound) handoff(m adapter.InboundContext) int {
- 	fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
+ type decision struct {
+ 	rule    adapter.Rule
+ 	matched bool
+diff --git a/route/conn.go b/route/conn.go
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -16,6 +16,7 @@
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/common/iponly"
+ 	"github.com/sagernet/sing-box/common/sniff"
+ 	"github.com/sagernet/sing-box/common/tlsfragment"
+ 	"github.com/sagernet/sing-box/common/tlsspoof"
+@@ -295,6 +296,26 @@
+ 	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
+ 		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+ 	}
++	if shared, ok := conn.(interface {
++		R1Relay(context.Context, net.PacketConn, *net.UDPConn, time.Duration, N.CloseHandlerFunc)
++	}); ok {
++		var raw *net.UDPConn
++		// Use offload only for a plain IP socket from the selected Direct
++		// outbound. A NAT, counter or protocol wrapper must retain control.
++		if out, ok := this.(adapter.Outbound); ok && out.Type() == "direct" && metadata.Destination.IsIP() {
++			if c, ok := remotePacketConn.(*iponly.PacketConn); ok {
++				base := c.NetPacketConn
++				if tracked, ok := base.(*trackedPacketConn); ok {
++					base = tracked.NetPacketConn
++				}
++				if u, ok := base.(*bufio.ExtendedUDPConn); ok {
++					raw = u.UDPConn
++				}
++			}
++		}
++		shared.R1Relay(ctx, remotePacketConn, raw, udpTimeout, onClose)
++		return
++	}
+ 	if udpTimeout > 0 {
+ 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
+ 	}
+@@ -322,7 +343,19 @@
+ }
+ 
+ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+-	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
++	// A borrowed R1 buffer stays valid through the synchronous transfer.
++	var err error
++	if r, ok := source.(interface{ R1Upload(net.Conn) error }); ok {
++		writer := destination
++		if t, ok := writer.(*trackedConn); ok {
++			writer = t.Conn
++		}
++		err = r.R1Upload(writer)
++	} else if w, ok := destination.(interface{ R1Download(net.Conn) error }); ok {
++		err = w.R1Download(source)
++	} else {
++		_, err = bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
++	}
+ 	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
+ }
+ 
+diff --git a/route/route.go b/route/route.go
+--- a/route/route.go
++++ b/route/route.go
+@@ -100,10 +100,15 @@
+ 		N.CloseOnHandshakeFailure(conn, onClose, r.hijackDNSStream(ctx, conn, metadata))
+ 		return nil
+ 	}
++	selectedRule, prepared := r1Decision(conn)
+ 	if deadline.NeedAdditionalReadDeadline(conn) {
+ 		conn = deadline.NewConn(conn)
+ 	}
+-	selectedRule, _, buffers, _, err := r.matchRule(ctx, &metadata, conn, nil)
++	var buffers []*buf.Buffer
++	var err error
++	if !prepared {
++		selectedRule, _, buffers, _, err = r.matchRule(ctx, &metadata, conn, nil)
++	}
+ 	if err != nil {
+ 		buf.ReleaseMulti(buffers)
+ 		return err
+@@ -260,10 +265,15 @@
+ 	if metadata.InboundType == C.TypeTun && metadata.Protocol == C.ProtocolDNS {
+ 		return r.hijackDNSPacket(ctx, conn, nil, metadata, onClose)
+ 	}
++	selectedRule, prepared := r1Decision(conn)
+ 	if deadline.NeedAdditionalReadDeadline(conn) {
+ 		conn = deadline.NewPacketConn(bufio.NewNetPacketConn(conn))
+ 	}
+-	selectedRule, _, _, packetBuffers, err := r.matchRule(ctx, &metadata, nil, conn)
++	var packetBuffers []*N.PacketBuffer
++	var err error
++	if !prepared {
++		selectedRule, _, _, packetBuffers, err = r.matchRule(ctx, &metadata, nil, conn)
++	}
+ 	if err != nil {
+ 		N.ReleaseMultiPacketBuffer(packetBuffers)
+ 		return err
