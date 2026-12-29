@@ -17,5 +17,5 @@ s=p.read_text()
 old='VERSION_NAME=1.15.0-alpha.17'
 assert s.count(old)==1
 assert s.count('VERSION_CODE=755')==1
-s=s.replace('VERSION_CODE=755','VERSION_CODE=756',1)
-p.write_text(s.replace(old,old+'-mirzaquic-zeptun-r1',1))
+s=s.replace('VERSION_CODE=755','VERSION_CODE=757',1)
+p.write_text(s.replace(old,old+'-zeptun-r1-a09bd80b',1))

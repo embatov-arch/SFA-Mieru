@@ -2,25 +2,33 @@
 set -Eeuo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
-test "$(git -C r1 rev-parse HEAD)" = e1f5b4af7aaaacf469b424758e6d5719855d716f
+test "$(git -C r1 rev-parse HEAD)" = a09bd80b5050753f13d815a099a7f16db09e1e68
 test "$(git -C zeptun rev-parse HEAD)" = ec93fcce9b5554bfc420f04fb22b5ed57cc1a41c
-echo '5c8eedc36126eab44c2f9d72e29529dabe73da3b5ea5fbae72560bbec0872b4e  r1/r1.patch' | sha256sum -c -
+test "$(git -C sing-box rev-parse HEAD)" = fcb5e9cd7eff1c0db45843c2e446783df2f7683e
+sha256sum r1/core.patch r1/r1.patch ci/r1-android.patch
 tool="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64"
 sys="$tool/sysroot/usr"
 pkg="$root/sing-box/protocol/zeptun"
 (
     cd sing-box
-    git apply ../r1/core.patch
+    # Android keeps TunInboundOptions for VpnService. The platform patch
+    # attaches route policy to the constructed inbound instead.
+    git apply --exclude=box.go ../r1/core.patch
     mkdir "$pkg"
-    cp ../r1/{inbound.go,router.go,bind.c} ../modules/zeptun/mobile.go ../zeptun/include/zeptun.h "$pkg/"
+    cp ../r1/{inbound.go,router.go,exchange.go,stream.go,batch.go,bind.c} ../modules/zeptun/mobile.go ../zeptun/include/zeptun.h "$pkg/"
     git apply ../ci/r1-android.patch
+    gofmt -w "$pkg"/*.go route/conn.go
+    git tag -f v1.15.0-alpha.17
+    grep -F 'shared.R1Relay(' route/conn.go
+    grep -F 'r.R1Upload(' route/conn.go
+    grep -F 'w.R1Download(' route/conn.go
+    if grep -Eq 'R1_LAB|with_ngtcp2|mirzaquic/ngtcp2' "$pkg"/*.go go.mod; then exit 1; fi
     grep -F 'zeptun.RegisterInbound(registry)' include/registry.go
     if grep -F 'sing-box/protocol/tun"' include/registry.go; then exit 1; fi
 )
 (
     cd zeptun
     git apply ../r1/r1.patch
-    python3 ../r1/bridge.py
     # Link the PIC archive into libbox.so. Android pthreads require Bionic.
     python3 - <<'PY'
 from pathlib import Path
@@ -46,7 +54,7 @@ CONF
     cp zig-out/lib/libzeptun.a "$pkg/"
 )
 "$tool/bin/llvm-nm" --defined-only "$pkg/libzeptun.a" > "$RUNNER_TEMP/r1-symbols.txt"
-for symbol in zeptun_install_box zeptun_create_from_json zeptun_start zeptun_network_changed; do
+for symbol in zeptun_install_box zeptun_create_from_json zeptun_start zeptun_network_changed r1_join r1_new_pool r1_acquire r1_release r1_delete_pool; do
     grep -E " [Tt] ${symbol}$" "$RUNNER_TEMP/r1-symbols.txt"
 done
 sha256sum "$pkg/libzeptun.a"

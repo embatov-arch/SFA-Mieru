@@ -1,18 +1,7 @@
 diff --git a/box.go b/box.go
-index ddf14f2..2ab6aab 100644
 --- a/box.go
 +++ b/box.go
-@@ -312,9 +312,6 @@ func New(options Options) (*Box, error) {
- 		} else {
- 			tag = F.ToString(i)
- 		}
--		if policy, ok := inboundOptions.Options.(interface{ SetRoutePolicy([]byte) }); ok {
--			policy.SetRoutePolicy(options.RawMessage)
--		}
- 		err = inboundManager.Create(
- 			ctx,
- 			router,
-@@ -326,6 +323,11 @@ func New(options Options) (*Box, error) {
+@@ -323,6 +323,11 @@
  		if err != nil {
  			return nil, E.Cause(err, "initialize inbound[", i, "]")
  		}
@@ -25,7 +14,6 @@ index ddf14f2..2ab6aab 100644
  	for i, serviceOptions := range options.Services {
  		var tag string
 diff --git a/experimental/libbox/service.go b/experimental/libbox/service.go
-index a3fddf2..6af02a5 100644
 --- a/experimental/libbox/service.go
 +++ b/experimental/libbox/service.go
 @@ -55,34 +55,43 @@ func (w *platformInterfaceWrapper) UsePlatformInterface() bool {
@@ -79,13 +67,71 @@ index a3fddf2..6af02a5 100644
  }
  
  func (w *platformInterfaceWrapper) ProcessPlatformOptions(options option.TunPlatformOptions) error {
+diff --git a/route/conn.go b/route/conn.go
+--- a/route/conn.go
++++ b/route/conn.go
+@@ -16,6 +16,7 @@
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	"github.com/sagernet/sing-box/common/dialer"
++	"github.com/sagernet/sing-box/common/iponly"
+ 	"github.com/sagernet/sing-box/common/sniff"
+ 	"github.com/sagernet/sing-box/common/tlsfragment"
+ 	"github.com/sagernet/sing-box/common/tlsspoof"
+@@ -295,6 +296,26 @@
+ 	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
+ 		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
+ 	}
++	if shared, ok := conn.(interface {
++		R1Relay(context.Context, net.PacketConn, *net.UDPConn, time.Duration, N.CloseHandlerFunc)
++	}); ok {
++		var raw *net.UDPConn
++		// Use offload only for a plain IP socket from the selected Direct
++		// outbound. A NAT, counter or protocol wrapper must retain control.
++		if out, ok := this.(adapter.Outbound); ok && out.Type() == "direct" && metadata.Destination.IsIP() {
++			if c, ok := remotePacketConn.(*iponly.PacketConn); ok {
++				base := c.NetPacketConn
++				if tracked, ok := base.(*trackedPacketConn); ok {
++					base = tracked.NetPacketConn
++				}
++				if u, ok := base.(*bufio.ExtendedUDPConn); ok {
++					raw = u.UDPConn
++				}
++			}
++		}
++		shared.R1Relay(ctx, remotePacketConn, raw, udpTimeout, onClose)
++		return
++	}
+ 	if udpTimeout > 0 {
+ 		ctx, conn = canceler.NewPacketConn(ctx, conn, udpTimeout)
+ 	}
+@@ -322,7 +343,19 @@
+ }
+ 
+ func (m *ConnectionManager) connectionCopy(ctx context.Context, source net.Conn, destination net.Conn, direction bool, done *atomic.Bool, onClose N.CloseHandlerFunc) {
+-	_, err := bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
++	// A borrowed R1 buffer stays valid through the synchronous transfer.
++	var err error
++	if r, ok := source.(interface{ R1Upload(net.Conn) error }); ok {
++		writer := destination
++		if t, ok := writer.(*trackedConn); ok {
++			writer = t.Conn
++		}
++		err = r.R1Upload(writer)
++	} else if w, ok := destination.(interface{ R1Download(net.Conn) error }); ok {
++		err = w.R1Download(source)
++	} else {
++		_, err = bufio.CopyWithIncreateBuffer(destination, source, bufio.DefaultIncreaseBufferAfter, bufio.DefaultBatchSize)
++	}
+ 	m.finishConnectionCopy(ctx, source, destination, err, direction, done, onClose)
+ }
+ 
 diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
-index cb64361..2dbf2bc 100644
 --- a/protocol/zeptun/inbound.go
 +++ b/protocol/zeptun/inbound.go
 @@ -1,8 +1,8 @@
 -// Linux, one Zeptun instance and one sing-box router per process.
-+// Android VpnService, one Zeptun instance per process.
++// Android VpnService owns the original descriptor. Only R1 reads the VPN.
  package zeptun
  
  /*
@@ -94,17 +140,23 @@ index cb64361..2dbf2bc 100644
  #include <stdlib.h>
  #include "zeptun.h"
  void bind_box(void);
-@@ -24,22 +24,20 @@ import (
+@@ -16,6 +16,7 @@
+ 	"io"
+ 	"net/netip"
+ 	"os"
++	"slices"
+ 	"sync"
+ 	"sync/atomic"
+ 	"syscall"
+@@ -25,6 +26,7 @@
  	"github.com/sagernet/sing-box/adapter"
  	"github.com/sagernet/sing-box/adapter/inbound"
  	"github.com/sagernet/sing-box/log"
 +	"github.com/sagernet/sing-box/option"
  	M "github.com/sagernet/sing/common/metadata"
  	"golang.org/x/sys/unix"
-+	"slices"
  )
- 
- // R1 exposes process-wide C callbacks. An active instance owns them until
+@@ -33,15 +35,11 @@
  // zeptun_destroy has joined the workers and all pending dials have returned.
  var active atomic.Pointer[Inbound]
  
@@ -116,13 +168,14 @@ index cb64361..2dbf2bc 100644
 -func (o *Options) SetRoutePolicy(raw []byte) { o.simple = plainPolicy(raw) }
 -
  type Inbound struct {
+ 	exchange
 +	mobile
-+	networkMu                                             sync.Mutex
-+	engine                                                *C.Zeptun
++	networkMu sync.Mutex
++	engine *C.Zeptun
  	router                                                adapter.Router
  	tag                                                   string
  	cfg                                                   []byte
-@@ -55,19 +53,24 @@ func RegisterInbound(registry *inbound.Registry) {
+@@ -57,19 +55,24 @@
  	inbound.Register(registry, "tun", NewInbound)
  }
  
@@ -139,6 +192,9 @@ index cb64361..2dbf2bc 100644
  	}
 -	if err = validateDevice(cfg); err != nil {
 -		return nil, err
+-	}
+-	return &Inbound{router: router, tag: tag, cfg: cfg, simpleRoutes: opts.simple, jobs: make(map[int]*pending)}, nil
+-}
 +	return z, nil
 +}
 +
@@ -149,14 +205,13 @@ index cb64361..2dbf2bc 100644
 +	defer z.networkMu.Unlock()
 +	if z.engine != nil {
 +		C.zeptun_network_changed(z.engine, 0)
- 	}
--	return &Inbound{router: router, tag: tag, cfg: cfg, simpleRoutes: opts.simple, jobs: make(map[int]*pending)}, nil
- }
++	}
++}
 +
  func (z *Inbound) Tag() string  { return z.tag }
  func (z *Inbound) Type() string { return "tun" }
  
-@@ -80,6 +83,9 @@ func (z *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -82,6 +85,9 @@
  		return fmt.Errorf("only one Zeptun inbound can run per process")
  	}
  	scope.Add(func() error { active.Store(nil); return nil })
@@ -166,14 +221,26 @@ index cb64361..2dbf2bc 100644
  	text := C.CString(string(z.cfg))
  	defer C.free(unsafe.Pointer(text))
  	var engine *C.Zeptun
-@@ -104,7 +110,14 @@ func (z *Inbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+@@ -89,10 +95,7 @@
+ 		return fmt.Errorf("cannot allocate R1 reply pool")
+ 	}
+ 	scope.Add(func() error { z.freePool(); return nil })
+-	// Benchmark only. Each mode starts in a fresh process and isolated netns.
+-	if os.Getenv("R1_LAB") != "native" {
+-		C.bind_box()
+-	}
++	C.bind_box()
+ 	if err := check(C.zeptun_create_from_json(text, C.size_t(len(z.cfg)), &engine)); err != nil {
+ 		return err
+ 	}
+@@ -116,7 +119,14 @@
  	if err := check(C.zeptun_start(engine)); err != nil {
  		return err
  	}
 +	z.networkMu.Lock()
 +	z.engine = engine
 +	z.networkMu.Unlock()
-+	z.logger.Info("Zeptun R1 active on ", z.device.Name, ", mtu=", z.device.MTU)
++	z.logger.Info("Zeptun R1 active on ", z.device.Name, ", mtu=", z.device.MTU, ", shared TCP/UDP a09bd80b")
  	scope.Add(func() error {
 +		z.networkMu.Lock()
 +		z.engine = nil
@@ -181,11 +248,12 @@ index cb64361..2dbf2bc 100644
  		var stats C.ZeptunStats
  		if C.zeptun_stats(engine, &stats) == 0 {
  			fmt.Fprintf(os.Stderr, "R1 rx_dropped=%d tx_dropped=%d udp_dropped=%d pool_exhausted=%d dns_hijacked=%d\n", stats.rx_dropped, stats.tx_dropped, stats.udp_dropped, stats.pool_exhausted, stats.dns_hijacked)
-@@ -157,7 +170,9 @@ func (z *Inbound) transfer(c io.Closer) int {
+@@ -169,8 +179,9 @@
  // Everything else, including DNS, sniffing and rejections, uses the full router.
- func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, framed *C.uint8_t) int {
+ func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, shared *C.uint8_t) int {
  	var out adapter.Outbound
--	if z.simpleRoutes {
+-	mode := os.Getenv("R1_LAB")
+-	if z.simpleRoutes && mode != "bridge" && mode != "router" {
 +	if meta.Destination.Port == 53 && slices.Contains(z.dns, meta.Destination.Addr) {
 +		meta.Protocol = "dns"
 +	} else if z.simpleRoutes {
@@ -193,19 +261,17 @@ index cb64361..2dbf2bc 100644
  		if d.Action == adapter.PreMatchContinue && d.Outbound != nil && d.Outbound.Type() == "direct" {
  			out = d.Outbound
 diff --git a/protocol/zeptun/router.go b/protocol/zeptun/router.go
-index c1c2037..e6fa708 100644
 --- a/protocol/zeptun/router.go
 +++ b/protocol/zeptun/router.go
-@@ -4,7 +4,7 @@ import (
+@@ -3,7 +3,6 @@
+ import (
  	"context"
- 	"encoding/binary"
  	"encoding/json"
 -	"fmt"
-+
- 	"io"
- 	"net"
- 	"os"
-@@ -88,33 +88,6 @@ func plainPolicy(data []byte) bool {
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	N "github.com/sagernet/sing/common/network"
+@@ -80,33 +79,6 @@
  	return true
  }
  
@@ -236,6 +302,6 @@ index c1c2037..e6fa708 100644
 -	return nil
 -}
 -
- // One connected Unix pair per routed flow. Go owns the router side, Zig the other.
- // The TCP setup signal is separate so sniffing can read the first payload.
+ // Both transports share the same bounded exchange. No payload file descriptors.
  func (z *Inbound) handoff(m adapter.InboundContext) int {
+ 	fd, err := unix.Eventfd(0, unix.EFD_NONBLOCK|unix.EFD_CLOEXEC)
