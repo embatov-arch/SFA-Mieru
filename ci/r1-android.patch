@@ -97,7 +97,7 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
  	M "github.com/sagernet/sing/common/metadata"
  	"golang.org/x/sys/unix"
  )
-@@ -33,15 +35,11 @@
+@@ -33,15 +35,12 @@
  // zeptun_destroy has joined the workers and all pending dials have returned.
  var active atomic.Pointer[Inbound]
  
@@ -111,12 +111,13 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
  type Inbound struct {
  	exchange
 +	mobile
++	udpDiagnostics
 +	networkMu                                             sync.Mutex
 +	engine                                                *C.Zeptun
  	router                                                adapter.Router
  	tag                                                   string
  	cfg                                                   []byte
-@@ -57,19 +55,24 @@
+@@ -57,19 +56,24 @@
  	inbound.Register(registry, "tun", NewInbound)
  }
  
@@ -152,7 +153,7 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
  func (z *Inbound) Tag() string  { return z.tag }
  func (z *Inbound) Type() string { return "tun" }
  
-@@ -82,6 +85,9 @@
+@@ -82,6 +86,9 @@
  		return fmt.Errorf("only one Zeptun inbound can run per process")
  	}
  	scope.Add(func() error { active.Store(nil); return nil })
@@ -162,7 +163,7 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
  	text := C.CString(string(z.cfg))
  	defer C.free(unsafe.Pointer(text))
  	var engine *C.Zeptun
-@@ -89,10 +95,7 @@
+@@ -89,10 +96,7 @@
  		return fmt.Errorf("cannot allocate R1 reply pool")
  	}
  	scope.Add(func() error { z.freePool(); return nil })
@@ -174,7 +175,7 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
  	if err := check(C.zeptun_create_from_json(text, C.size_t(len(z.cfg)), &engine)); err != nil {
  		return err
  	}
-@@ -116,7 +119,14 @@
+@@ -116,7 +120,14 @@
  	if err := check(C.zeptun_start(engine)); err != nil {
  		return err
  	}
@@ -189,7 +190,7 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
  		var stats C.ZeptunStats
  		if C.zeptun_stats(engine, &stats) == 0 {
  			fmt.Fprintf(os.Stderr, "R1 rx_dropped=%d tx_dropped=%d udp_dropped=%d pool_exhausted=%d dns_hijacked=%d\n", stats.rx_dropped, stats.tx_dropped, stats.udp_dropped, stats.pool_exhausted, stats.dns_hijacked)
-@@ -170,8 +180,9 @@
+@@ -170,8 +181,9 @@
  func (z *Inbound) open(ctx context.Context, meta adapter.InboundContext, shared *C.uint8_t) int {
  	var out adapter.Outbound
  	var d decision
@@ -197,7 +198,7 @@ diff --git a/protocol/zeptun/inbound.go b/protocol/zeptun/inbound.go
 -	if z.simpleRoutes && mode != "bridge" && mode != "router" {
 +	if meta.Destination.Port == 53 && slices.Contains(z.dns, meta.Destination.Addr) {
 +		meta.Protocol = "dns"
-+	} else if z.simpleRoutes {
++	} else if z.simpleRoutes && meta.Network != "udp" {
  		var err error
  		d, out, err = z.prepare(ctx, &meta)
  		if err != nil {
@@ -342,3 +343,174 @@ diff --git a/route/route.go b/route/route.go
  	if err != nil {
  		N.ReleaseMultiPacketBuffer(packetBuffers)
  		return err
+diff --git a/protocol/zeptun/mmsg.go b/protocol/zeptun/mmsg.go
+--- a/protocol/zeptun/mmsg.go
++++ b/protocol/zeptun/mmsg.go
+@@ -55,11 +55,12 @@
+ 			return
+ 		}
+ 		binary.BigEndian.PutUint16((*[2]byte)(unsafe.Pointer(&b.peer.Port))[:], dst.Port())
+-		// Android VpnService cannot consume GRO. Receive separate frames
+-		// together so the TUN writer never has to recopy a GRO superpacket.
+-		if runtime.GOOS != "android" {
+-			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
+-		}
++		// The outer socket is independent of the VpnService packet format.
++		if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1); err != nil {
++			reportUDP(0, "UDP_GRO unavailable; using separate datagrams", err)
++		} else {
++			reportUDP(1, "UDP_GRO enabled; awaiting merged traffic", nil)
++		}
+ 	})
+ 	if err != nil || b.length == 0 {
+ 		return nil
+diff --git a/protocol/zeptun/batch.go b/protocol/zeptun/batch.go
+--- a/protocol/zeptun/batch.go
++++ b/protocol/zeptun/batch.go
+@@ -6,7 +6,8 @@
+ 	"errors"
+ 	"io"
+ 	"net"
+-	"sync"
++	"sync"
++	"sync/atomic"
+ 	"time"
+ 	"unsafe"
+ 
+@@ -16,7 +17,24 @@
+ 	"golang.org/x/sys/unix"
+ )
+ 
+-type packets struct{ *link }
++type packets struct{ *link }
++
++// Report capabilities separately from actual traffic, once per VPN session.
++func reportUDP(event int, msg string, err error) {
++	z := active.Load()
++	if z == nil || !z.udpEvents[event].CompareAndSwap(false, true) {
++		return
++	}
++	if err != nil {
++		z.logger.Info("R1 Direct UDP: ", msg, ": ", err)
++	} else {
++		z.logger.Info("R1 Direct UDP: ", msg)
++	}
++}
++
++type udpDiagnostics struct {
++	udpEvents [5]atomic.Bool
++}
+ 
+ var _ N.PacketConn = (*packets)(nil)
+ 
+@@ -150,7 +168,9 @@
+ type batchWriter struct {
+ 	batchIO
+ 	msgs    [burst]mmsg
+-	entries [burst]batchEntry
++	entries [burst]batchEntry
++	vectors [burst]unix.Iovec
++	ends [burst]int
+ }
+ 
+ // Partial sends commit only their prefix. If GSO is rejected, expand just
+@@ -171,20 +191,61 @@
+ 		if w.noGSO {
+ 			return w.plain(v)
+ 		}
+-		for i, s := range v {
+-			m, e := &w.tx.msgs[i], &w.tx.entries[i]
+-			e.bind(m, s, &w.batch.peer, w.batch.length)
+-			if s.segment > 0 && uint32(s.segment) < s.size {
+-				control := segmentControl(e.control[:], s.segment)
+-				m.hdr.Control = &control[0]
+-				m.hdr.SetControllen(len(control))
+-			}
+-		}
+-		n, err := w.flush(w.tx.msgs[:len(v)])
+-		if err != nil {
+-			if n < len(v) && w.tx.msgs[n].hdr.Control != nil && (errors.Is(err, unix.EIO) || errors.Is(err, unix.EMSGSIZE) || errors.Is(err, unix.EINVAL) || errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOPROTOOPT)) {
+-				w.noGSO = true
+-				v = v[n:]
++		// One flow, one peer. Borrow only frames already in this batch.
++		// A UDP_SEGMENT message may end with one shorter datagram.
++		count := 0
++		for i := 0; i < len(v); {
++			s := v[i]
++			m, e := &w.tx.msgs[count], &w.tx.entries[count]
++			e.bind(m, s, &w.batch.peer, w.batch.length)
++			end := i + 1
++			seg := s.segment
++			if seg == 0 && s.size > 0 && s.size <= 32753 {
++				total := s.size
++				for end < len(v) && end-i < 64 {
++					t := v[end]
++					if t.segment != 0 || t.size == 0 || t.size > s.size || total+t.size > 65507 {
++						break
++					}
++					total += t.size
++					end++
++					if t.size < s.size {
++						break
++					}
++				}
++				if end > i+1 {
++					seg = uint16(s.size)
++					for j := i; j < end; j++ {
++						vec := &w.tx.vectors[j]
++						vec.Base = (*byte)(v[j].data)
++						vec.SetLen(int(v[j].size))
++					}
++					m.hdr.Iov = &w.tx.vectors[i]
++					m.hdr.Iovlen = uint64(end-i)
++				}
++			}
++			if end > i+1 || (seg > 0 && uint32(seg) < s.size) {
++				control := segmentControl(e.control[:], seg)
++				m.hdr.Control = &control[0]
++				m.hdr.SetControllen(len(control))
++			}
++			w.tx.ends[count] = end
++			count++
++			i = end
++		}
++		n, err := w.flush(w.tx.msgs[:count])
++		if err != nil {
++			if n < count && w.tx.msgs[n].hdr.Control != nil &&
++				(errors.Is(err, unix.EIO) || errors.Is(err, unix.EMSGSIZE) || errors.Is(err, unix.EINVAL) ||
++				 errors.Is(err, unix.EOPNOTSUPP) || errors.Is(err, unix.ENOPROTOOPT) || errors.Is(err, unix.EPERM) || errors.Is(err, unix.ENOSYS)) {
++				reportUDP(2, "UDP_SEGMENT rejected; retrying unsent datagrams", err)
++				w.noGSO = !errors.Is(err, unix.EMSGSIZE)
++				if n > 0 {
++					v = v[w.tx.ends[n-1]:]
++				}
++				if !w.noGSO {
++					return w.plain(v)
++				}
+ 				continue
+ 			}
+ 			return err
+@@ -213,7 +274,9 @@
+ 			}
+ 		}
+ 		if grouped != 0 {
+-			w.p.x.gso.Add(grouped)
++			if w.p.x.gso.Add(grouped) == grouped {
++				reportUDP(3, "UDP_SEGMENT (USO) accepted multi-datagram send", nil)
++			}
+ 		}
+ 		i += n
+ 	}
+@@ -312,8 +375,10 @@
+ 			continue
+ 		}
+ 		s.size, s.segment = m.size, seg
+-		if seg != 0 {
+-			p.x.gro.Add(1)
++		if seg != 0 && m.size > uint32(seg) {
++			if p.x.gro.Add(1) == 1 {
++				reportUDP(4, "UDP_GRO received merged datagrams", nil)
++			}
+ 		}
+ 		v[used] = s
+ 		used++
