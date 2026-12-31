@@ -1,11 +1,11 @@
 sing-box=fcb5e9cd7eff1c0db45843c2e446783df2f7683e
 sfa=c9ca21f80d058662ad023b7c4d5997cc621d8a5d
 zeptun=ec93fcce9b5554bfc420f04fb22b5ed57cc1a41c
-r1=498c192c63a02065391984e0cab34cd538e55c8f
+r1=67574faf2e8bbb2736a94b2b74fba597b7a8ba7e
 zig=0.17.1
 go=1.27.4
 ndk=28.0.13004108
 abi=arm64-v8a
-version_code=760
+version_code=761
 sdk=37.1
 java=17
