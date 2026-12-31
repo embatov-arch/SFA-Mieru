@@ -262,8 +262,8 @@ diff --git a/route/conn.go b/route/conn.go
  	} else if metadata.RouteOriginalDestination.IsValid() && metadata.RouteOriginalDestination != metadata.Destination {
  		remotePacketConn = bufio.NewDestinationNATPacketConn(bufio.NewPacketConn(remotePacketConn), metadata.Destination, metadata.RouteOriginalDestination)
  	}
-+	if shared, ok := conn.(interface {
-+		R1Relay(context.Context, net.PacketConn, *net.UDPConn, time.Duration, N.CloseHandlerFunc)
++	if shared, ok := r1UnderCache(conn).(interface {
++		R1Relay(context.Context, net.PacketConn, *net.UDPConn, time.Duration, N.CloseHandlerFunc, ...N.PacketConn)
 +	}); ok {
 +		var raw *net.UDPConn
 +		// Use offload only for a plain IP socket from the selected Direct
@@ -279,7 +279,7 @@ diff --git a/route/conn.go b/route/conn.go
 +				}
 +			}
 +		}
-+		shared.R1Relay(ctx, remotePacketConn, raw, udpTimeout, onClose)
++		shared.R1Relay(ctx, remotePacketConn, raw, udpTimeout, onClose, conn)
 +		return
 +	}
  	if udpTimeout > 0 {
@@ -346,15 +346,14 @@ diff --git a/route/route.go b/route/route.go
 diff --git a/protocol/zeptun/mmsg.go b/protocol/zeptun/mmsg.go
 --- a/protocol/zeptun/mmsg.go
 +++ b/protocol/zeptun/mmsg.go
-@@ -55,11 +55,12 @@
+@@ -55,10 +55,12 @@
  			return
  		}
  		binary.BigEndian.PutUint16((*[2]byte)(unsafe.Pointer(&b.peer.Port))[:], dst.Port())
--		// Android VpnService cannot consume GRO. Receive separate frames
--		// together so the TUN writer never has to recopy a GRO superpacket.
--		if runtime.GOOS != "android" {
--			_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
--		}
+-		// Probe the outer UDP socket independently of TUN capabilities.
+-		// The native UDP stack splits GRO spans for packet-only TUNs.
+-		// On rejection this fresh socket still receives ordinary datagrams.
+-		_ = unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1)
 +		// The outer socket is independent of the VpnService packet format.
 +		if err := unix.SetsockoptInt(int(fd), unix.IPPROTO_UDP, unix.UDP_GRO, 1); err != nil {
 +			reportUDP(0, "UDP_GRO unavailable; using separate datagrams", err)
@@ -367,12 +366,11 @@ diff --git a/protocol/zeptun/mmsg.go b/protocol/zeptun/mmsg.go
 diff --git a/protocol/zeptun/batch.go b/protocol/zeptun/batch.go
 --- a/protocol/zeptun/batch.go
 +++ b/protocol/zeptun/batch.go
-@@ -6,7 +6,8 @@
- 	"errors"
+@@ -7,7 +7,8 @@
  	"io"
  	"net"
--	"sync"
-+	"sync"
+ 	"os"
+ 	"sync"
 +	"sync/atomic"
  	"time"
  	"unsafe"

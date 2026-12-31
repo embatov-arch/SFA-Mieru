@@ -51,7 +51,7 @@ elif sys.argv[1] == 'keys':
               ['ci/android-builder.py','ci/zeptun-android.sh','ci/r1-android.patch',
                'r1/core.patch','r1/dns.patch','r1/selection.go','r1/inbound.go',
                'r1/router.go','r1/exchange.go','r1/stream.go','r1/batch.go',
-               'r1/mmsg.go','r1/bind.c', *sorted(Path('modules/zeptun').glob('*.go'))])
+               'r1/mmsg.go','r1/bind.c','r1/r1udp.go', *sorted(Path('r1/packetpath').glob('*')), *sorted(Path('modules/zeptun').glob('*.go'))])
     apk = key('apk', [aar, pins['sfa'], pins['version_code'], os.getenv('CERT','')],
               ['ci/android-app.py','ci/package.sh'])
     emit('native', native)
